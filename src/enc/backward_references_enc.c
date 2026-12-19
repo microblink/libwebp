@@ -273,6 +273,10 @@ int VP8LHashChainFill(VP8LHashChain* const p, int quality,
   assert(size > 0);
   assert(p->size != 0);
   assert(p->offset_length != NULL);
+  assert(size <= p->size);
+  if (size > p->size) {
+    return WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
+  }
 
   if (size <= 2) {
     p->offset_length[0] = p->offset_length[size - 1] = 0;

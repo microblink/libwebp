@@ -416,6 +416,12 @@ static int EncoderAnalyze(VP8LEncoder* const enc,
     }
     crunch_configs[i].sub_configs_size = n_lz77s;
   }
+  if (config->image_hint == WEBP_HINT_PHOTO && !low_effort) {
+    for (i = 0; i < *crunch_configs_size; ++i) {
+      crunch_configs[i].sub_configs[0].lz77 = kLZ77RLE;
+      crunch_configs[i].sub_configs_size = 1;
+    }
+  }
   return 1;
 }
 
@@ -428,7 +434,15 @@ static int EncoderInit(VP8LEncoder* const enc) {
   // at most MAX_REFS_BLOCK_PER_IMAGE blocks used:
   const int refs_block_size = (pix_cnt - 1) / MAX_REFS_BLOCK_PER_IMAGE + 1;
   int i;
-  if (!VP8LHashChainInit(&enc->hash_chain, pix_cnt)) return 0;
+  const int rle_only =
+      (enc->config->image_hint == WEBP_HINT_PHOTO && enc->config->method > 0);
+  const int sub_images_size =
+      (int)(VP8LSubSampleSize(width, MIN_TRANSFORM_BITS) *
+            VP8LSubSampleSize(height, MIN_TRANSFORM_BITS)) +
+      MAX_PALETTE_SIZE;
+  const int hash_chain_size =
+      (rle_only && sub_images_size < pix_cnt) ? sub_images_size : pix_cnt;
+  if (!VP8LHashChainInit(&enc->hash_chain, hash_chain_size)) return 0;
 
   for (i = 0; i < 4; ++i) VP8LBackwardRefsInit(&enc->refs[i], refs_block_size);
 
@@ -887,6 +901,13 @@ static int EncodeImageInternal(
   int hdr_size_tmp;
   VP8LHashChain hash_chain_histogram;  // histogram image hash chain
   size_t bw_size_best = ~(size_t)0;
+  int need_hash_chain = 0;
+  for (sub_configs_idx = 0; sub_configs_idx < config->sub_configs_size;
+       ++sub_configs_idx) {
+    if (config->sub_configs[sub_configs_idx].lz77 != kLZ77RLE) {
+      need_hash_chain = 1;
+    }
+  }
   assert(histogram_bits_in >= MIN_HUFFMAN_BITS);
   assert(histogram_bits_in <= MAX_HUFFMAN_BITS);
   assert(hdr_size != NULL);
@@ -906,7 +927,8 @@ static int EncodeImageInternal(
   }
 
   percent_range = remaining_percent / 5;
-  if (!VP8LHashChainFill(hash_chain, quality, argb, width, height,
+  if (need_hash_chain &&
+      !VP8LHashChainFill(hash_chain, quality, argb, width, height,
                          low_effort, pic, percent_range, percent)) {
     goto Error;
   }
@@ -1097,6 +1119,18 @@ static void ApplySubtractGreen(VP8LEncoder* const enc, int width, int height,
   VP8LSubtractGreenFromBlueAndRed(enc->argb, width * height);
 }
 
+static int MBSearchStripes(const VP8LEncoder* const enc, int low_effort,
+                           int rows) {
+  const WebPConfig* const config = enc->config;
+  int stripes;
+  if (low_effort || config->image_hint != WEBP_HINT_PHOTO ||
+      config->thread_level <= 0) {
+    return 1;
+  }
+  stripes = rows / 8;
+  return (stripes < 1) ? 1 : (stripes > 8) ? 8 : stripes;
+}
+
 static int ApplyPredictFilter(VP8LEncoder* const enc, int width, int height,
                               int quality, int low_effort,
                               int used_subtract_green, VP8LBitWriter* const bw,
@@ -1116,7 +1150,10 @@ static int ApplyPredictFilter(VP8LEncoder* const enc, int width, int height,
                          enc->argb, enc->argb_scratch, enc->transform_data,
                          near_lossless_strength, enc->config->exact,
                          used_subtract_green, enc->pic, percent_range / 2,
-                         percent, best_bits)) {
+                         percent,
+                         MBSearchStripes(enc, low_effort,
+                                         VP8LSubSampleSize(height, max_bits)),
+                         best_bits)) {
     return 0;
   }
   VP8LPutBits(bw, TRANSFORM_PRESENT, 1);
@@ -1138,7 +1175,10 @@ static int ApplyCrossColorFilter(VP8LEncoder* const enc, int width, int height,
 
   if (!VP8LColorSpaceTransform(width, height, min_bits, quality, enc->argb,
                                enc->transform_data, enc->pic, percent_range / 2,
-                               percent, best_bits)) {
+                               percent,
+                               MBSearchStripes(enc, low_effort,
+                                               VP8LSubSampleSize(height, min_bits)),
+                               best_bits)) {
     return 0;
   }
   VP8LPutBits(bw, TRANSFORM_PRESENT, 1);
