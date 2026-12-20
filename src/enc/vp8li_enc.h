@@ -29,6 +29,7 @@
 #include "src/enc/backward_references_enc.h"
 #include "src/enc/histogram_enc.h"
 #include "src/utils/bit_writer_utils.h"
+#include "src/utils/thread_utils.h"
 #include "src/webp/encode.h"
 #include "src/webp/format_constants.h"
 #include "src/webp/types.h"
@@ -81,6 +82,7 @@ typedef struct {
   struct VP8LBackwardRefs refs[4];  // Backward Refs array for temporaries.
   VP8LHashChain hash_chain;         // HashChain data for constructing
                                     // backward references.
+  MBStripeRunner stripe_runner;  // striped searches, kept for the whole encode
 } VP8LEncoder;
 
 //------------------------------------------------------------------------------
@@ -115,12 +117,13 @@ WEBP_NODISCARD int VP8LResidualImage(
     uint32_t* const argb, uint32_t* const argb_scratch, uint32_t* const image,
     int near_lossless, int exact, int used_subtract_green,
     const WebPPicture* const pic, int percent_range, int* const percent,
-    int* const best_bits);
+    int num_stripes, MBStripeRunner* const runner, int* const best_bits);
 
 WEBP_NODISCARD int VP8LColorSpaceTransform(
     int width, int height, int bits, int quality, uint32_t* const argb,
     uint32_t* image, const WebPPicture* const pic, int percent_range,
-    int* const percent, int* const best_bits);
+    int* const percent, int num_stripes, MBStripeRunner* const runner,
+    int* const best_bits);
 
 void VP8LOptimizeSampling(uint32_t* const image, int full_width,
                           int full_height, int bits, int max_bits,

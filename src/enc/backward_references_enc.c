@@ -269,6 +269,10 @@ int VP8LHashChainFill(VP8LHashChain* const p, int quality,
   assert(size > 0);
   assert(p->size != 0);
   assert(p->offset_length != NULL);
+  assert(size <= p->size);
+  if (size > p->size) {
+    return WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
+  }
 
   if (size <= 2) {
     p->offset_length[0] = p->offset_length[size - 1] = 0;
@@ -744,11 +748,98 @@ static void BackwardReferences2DLocality(int xsize,
 // implies disabling the local color cache). The local color cache is also
 // disabled for the lower (<= 25) quality.
 // Returns 0 in case of memory error.
+// One group of cache sizes [lo, hi] of CalculateBestCacheSize. Every cache
+// size has its own histogram and colour cache, so groups walk the references
+// independently and count exactly what the single loop counts. The key of
+// size i is the top i bits of the pixel hash, as in the single loop.
+typedef struct {
+  const uint32_t* argb;
+  const VP8LBackwardRefs* refs;
+  VP8LHistogram** histos;
+  VP8LColorCache* hashers;
+  int lo, hi;
+} CacheBitsGroup;
+
+static int CacheBitsGroupHook(void* arg1, void* arg2) {
+  const CacheBitsGroup* const grp = (const CacheBitsGroup*)arg1;
+  const uint32_t* argb = grp->argb;
+  VP8LHistogram** const histos = grp->histos;
+  VP8LColorCache* const hashers = grp->hashers;
+  const int lo = grp->lo;
+  const int hi = grp->hi;
+  const int lo_cache = (lo > 1) ? lo : 1;  // cache sizes >= 1 in this group
+  VP8LRefsCursor c = VP8LRefsCursorInit(grp->refs);
+  int i;
+  (void)arg2;
+  while (VP8LRefsCursorOk(&c)) {
+    const PixOrCopy* const v = c.cur_pos;
+    if (PixOrCopyIsLiteral(v)) {
+      const uint32_t pix = *argb++;
+      const uint32_t a = (pix >> 24) & 0xff;
+      const uint32_t r = (pix >> 16) & 0xff;
+      const uint32_t g = (pix >> 8) & 0xff;
+      const uint32_t b = (pix >> 0) & 0xff;
+      if (lo == 0) {
+        ++histos[0]->blue[b];
+        ++histos[0]->literal[g];
+        ++histos[0]->red[r];
+        ++histos[0]->alpha[a];
+      }
+      if (hi >= 1) {
+        int key = VP8LHashPix(pix, 32 - hi);
+        for (i = hi; i >= lo_cache; --i, key >>= 1) {
+          if (VP8LColorCacheLookup(&hashers[i], key) == pix) {
+            ++histos[i]->literal[NUM_LITERAL_CODES + NUM_LENGTH_CODES + key];
+          } else {
+            VP8LColorCacheSet(&hashers[i], key, pix);
+            ++histos[i]->blue[b];
+            ++histos[i]->literal[g];
+            ++histos[i]->red[r];
+            ++histos[i]->alpha[a];
+          }
+        }
+      }
+    } else {
+      int code, extra_bits, extra_bits_value;
+      int len = PixOrCopyLength(v);
+      uint32_t argb_prev = *argb ^ 0xffffffffu;
+      VP8LPrefixEncode(len, &code, &extra_bits, &extra_bits_value);
+      for (i = lo; i <= hi; ++i) {
+        ++histos[i]->literal[NUM_LITERAL_CODES + code];
+      }
+      do {
+        if (*argb != argb_prev) {
+          if (hi >= 1) {
+            int key = VP8LHashPix(*argb, 32 - hi);
+            for (i = hi; i >= lo_cache; --i, key >>= 1) {
+              hashers[i].colors[key] = *argb;
+            }
+          }
+          argb_prev = *argb;
+        }
+        argb++;
+      } while (--len != 0);
+    }
+    VP8LRefsCursorNext(&c);
+  }
+  return 1;
+}
+
+// Number of largest cache sizes CalculateBestCacheSize() tries besides 0 (no
+// cache); all of them unless the build sets fewer.
+#ifndef MB_CACHE_SEARCH_TOP
+#define MB_CACHE_SEARCH_TOP MAX_COLOR_CACHE_BITS
+#endif
+
 WEBP_NODISCARD static int CalculateBestCacheSize(
     const uint32_t* argb, int quality, const VP8LBackwardRefs* const refs,
-    int* const best_cache_bits) {
+    int* const best_cache_bits, MBStripeRunner* const runner) {
   int i;
   const int cache_bits_max = (quality <= 25) ? 0 : *best_cache_bits;
+  // Sizes tried: 0 and cache_bits_lo..cache_bits_max.
+  const int cache_bits_lo = (cache_bits_max - MB_CACHE_SEARCH_TOP + 1 > 1)
+                                ? cache_bits_max - MB_CACHE_SEARCH_TOP + 1
+                                : 1;
   uint64_t entropy_min = WEBP_UINT64_MAX;
   int cc_init[MAX_COLOR_CACHE_BITS + 1] = {0};
   VP8LColorCache hashers[MAX_COLOR_CACHE_BITS + 1];
@@ -766,12 +857,45 @@ WEBP_NODISCARD static int CalculateBestCacheSize(
 
   // Allocate data.
   for (i = 0; i <= cache_bits_max; ++i) {
+    if (i != 0 && i < cache_bits_lo) continue;
     histos[i] = VP8LAllocateHistogram(i);
     if (histos[i] == NULL) goto Error;
     VP8LHistogramInit(histos[i], i, /*init_arrays=*/1);
     if (i == 0) continue;
     cc_init[i] = VP8LColorCacheInit(&hashers[i], i);
     if (!cc_init[i]) goto Error;
+  }
+
+  // With a runner, split the cache sizes over up to 4 groups run in parallel;
+  // same counts as the loop below.
+  if (runner != NULL) {
+    CacheBitsGroup groups[4];
+    const int num_bits = cache_bits_max + 1;
+    int num_groups = (num_bits < 4) ? num_bits : 4;
+    int k;
+    for (k = 0; k < num_groups; ++k) {
+      groups[k].argb = argb;
+      groups[k].refs = refs;
+      groups[k].histos = histos;
+      groups[k].hashers = hashers;
+      groups[k].lo = num_bits * k / num_groups;
+      groups[k].hi = num_bits * (k + 1) / num_groups - 1;
+    }
+    if (cache_bits_lo > 1) {
+      // Size 0 alone, cache_bits_lo..cache_bits_max split over the others.
+      const int num_hi = cache_bits_max - cache_bits_lo + 1;
+      num_groups = 1 + ((num_hi < 3) ? num_hi : 3);
+      groups[0].lo = groups[0].hi = 0;
+      for (k = 1; k < num_groups; ++k) {
+        groups[k].lo = cache_bits_lo + num_hi * (k - 1) / (num_groups - 1);
+        groups[k].hi = cache_bits_lo + num_hi * k / (num_groups - 1) - 1;
+      }
+    }
+    if (!MBRunStripes(runner, CacheBitsGroupHook, groups, sizeof(groups[0]),
+                      num_groups)) {
+      goto Error;
+    }
+    goto Select;
   }
 
   // Find the cache_bits giving the lowest entropy. The search is done in a
@@ -793,7 +917,7 @@ WEBP_NODISCARD static int CalculateBestCacheSize(
       ++histos[0]->red[r];
       ++histos[0]->alpha[a];
       // Deal with cache_bits > 0.
-      for (i = cache_bits_max; i >= 1; --i, key >>= 1) {
+      for (i = cache_bits_max; i >= cache_bits_lo; --i, key >>= 1) {
         if (VP8LColorCacheLookup(&hashers[i], key) == pix) {
           ++histos[i]->literal[NUM_LITERAL_CODES + NUM_LENGTH_CODES + key];
         } else {
@@ -815,6 +939,7 @@ WEBP_NODISCARD static int CalculateBestCacheSize(
       uint32_t argb_prev = *argb ^ 0xffffffffu;
       VP8LPrefixEncode(len, &code, &extra_bits, &extra_bits_value);
       for (i = 0; i <= cache_bits_max; ++i) {
+        if (histos[i] == NULL) continue;
         ++histos[i]->literal[NUM_LITERAL_CODES + code];
       }
       // Update the color caches.
@@ -822,7 +947,7 @@ WEBP_NODISCARD static int CalculateBestCacheSize(
         if (*argb != argb_prev) {
           // Efficiency: insert only if the color changes.
           int key = VP8LHashPix(*argb, 32 - cache_bits_max);
-          for (i = cache_bits_max; i >= 1; --i, key >>= 1) {
+          for (i = cache_bits_max; i >= cache_bits_lo; --i, key >>= 1) {
             hashers[i].colors[key] = *argb;
           }
           argb_prev = *argb;
@@ -833,8 +958,11 @@ WEBP_NODISCARD static int CalculateBestCacheSize(
     VP8LRefsCursorNext(&c);
   }
 
+Select:
   for (i = 0; i <= cache_bits_max; ++i) {
-    const uint64_t entropy = VP8LHistogramEstimateBits(histos[i]);
+    uint64_t entropy;
+    if (histos[i] == NULL) continue;  // size not tried
+    entropy = VP8LHistogramEstimateBits(histos[i]);
     if (i == 0 || entropy < entropy_min) {
       entropy_min = entropy;
       *best_cache_bits = i;
@@ -901,7 +1029,7 @@ WEBP_NODISCARD static int GetBackwardReferences(
     int width, int height, const uint32_t* const argb, int quality,
     int lz77_types_to_try, int cache_bits_max, int do_no_cache,
     const VP8LHashChain* const hash_chain, VP8LBackwardRefs* const refs,
-    int* const cache_bits_best) {
+    int* const cache_bits_best, MBStripeRunner* const runner) {
   VP8LHistogram* histo = NULL;
   int i, lz77_type;
   // Index 0 is for a color cache, index 1 for no cache (if needed).
@@ -948,7 +1076,8 @@ WEBP_NODISCARD static int GetBackwardReferences(
 
       if (i == 0) {
         // Try with a color cache.
-        if (!CalculateBestCacheSize(argb, quality, refs_tmp, &cache_bits)) {
+        if (!CalculateBestCacheSize(argb, quality, refs_tmp, &cache_bits,
+                                    runner)) {
           goto Error;
         }
         if (cache_bits > 0) {
@@ -1028,7 +1157,7 @@ int VP8LGetBackwardReferences(
     int low_effort, int lz77_types_to_try, int cache_bits_max, int do_no_cache,
     const VP8LHashChain* const hash_chain, VP8LBackwardRefs* const refs,
     int* const cache_bits_best, const WebPPicture* const pic, int percent_range,
-    int* const percent) {
+    int* const percent, MBStripeRunner* const runner) {
   if (low_effort) {
     *cache_bits_best = cache_bits_max;
     if (GetBackwardReferencesLowEffort(width, height, argb, cache_bits_best,
@@ -1038,7 +1167,7 @@ int VP8LGetBackwardReferences(
   } else {
     if (!GetBackwardReferences(width, height, argb, quality, lz77_types_to_try,
                                cache_bits_max, do_no_cache, hash_chain, refs,
-                               cache_bits_best)) {
+                               cache_bits_best, runner)) {
       return WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
     }
   }

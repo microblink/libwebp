@@ -254,6 +254,144 @@ static void GetCombinedEntropyUnrefined_NEON(
   *zero_bits = zbits;
 }
 
+static void CollectColorBlueTransforms_NEON(const uint32_t* WEBP_RESTRICT argb,
+                                            int stride, int tile_width,
+                                            int tile_height, int green_to_blue,
+                                            int red_to_blue, uint32_t histo[]) {
+  const int8x8_t mult_g = vdup_n_s8((int8_t)green_to_blue);
+  const int8x8_t mult_r = vdup_n_s8((int8_t)red_to_blue);
+  const int width8 = tile_width & ~7;
+  int y;
+  for (y = 0; y < tile_height; ++y) {
+    const uint32_t* const src = argb + y * stride;
+    int x;
+    for (x = 0; x < width8; x += 8) {
+      uint8_t values[8];
+      const uint8x8x4_t in = vld4_u8((const uint8_t*)(src + x));
+      const int16x8_t dg =
+          vshrq_n_s16(vmull_s8(mult_g, vreinterpret_s8_u8(in.val[1])), 5);
+      const int16x8_t dr =
+          vshrq_n_s16(vmull_s8(mult_r, vreinterpret_s8_u8(in.val[2])), 5);
+      const int16x8_t b = vreinterpretq_s16_u16(vmovl_u8(in.val[0]));
+      const int16x8_t nb = vsubq_s16(vsubq_s16(b, dg), dr);
+      vst1_u8(values, vmovn_u16(vreinterpretq_u16_s16(nb)));
+      ++histo[values[0]];
+      ++histo[values[1]];
+      ++histo[values[2]];
+      ++histo[values[3]];
+      ++histo[values[4]];
+      ++histo[values[5]];
+      ++histo[values[6]];
+      ++histo[values[7]];
+    }
+  }
+  if (width8 < tile_width) {
+    VP8LCollectColorBlueTransforms_C(argb + width8, stride, tile_width - width8,
+                                     tile_height, green_to_blue, red_to_blue,
+                                     histo);
+  }
+}
+
+static void CollectColorRedTransforms_NEON(const uint32_t* WEBP_RESTRICT argb,
+                                           int stride, int tile_width,
+                                           int tile_height, int green_to_red,
+                                           uint32_t histo[]) {
+  const int8x8_t mult_g = vdup_n_s8((int8_t)green_to_red);
+  const int width8 = tile_width & ~7;
+  int y;
+  for (y = 0; y < tile_height; ++y) {
+    const uint32_t* const src = argb + y * stride;
+    int x;
+    for (x = 0; x < width8; x += 8) {
+      uint8_t values[8];
+      const uint8x8x4_t in = vld4_u8((const uint8_t*)(src + x));
+      const int16x8_t dg =
+          vshrq_n_s16(vmull_s8(mult_g, vreinterpret_s8_u8(in.val[1])), 5);
+      const int16x8_t r = vreinterpretq_s16_u16(vmovl_u8(in.val[2]));
+      vst1_u8(values, vmovn_u16(vreinterpretq_u16_s16(vsubq_s16(r, dg))));
+      ++histo[values[0]];
+      ++histo[values[1]];
+      ++histo[values[2]];
+      ++histo[values[3]];
+      ++histo[values[4]];
+      ++histo[values[5]];
+      ++histo[values[6]];
+      ++histo[values[7]];
+    }
+  }
+  if (width8 < tile_width) {
+    VP8LCollectColorRedTransforms_C(argb + width8, stride, tile_width - width8,
+                                    tile_height, green_to_red, histo);
+  }
+}
+
+static void PredictorSub11_NEON(const uint32_t* in, const uint32_t* upper,
+                                int num_pixels, uint32_t* WEBP_RESTRICT out) {
+  int i;
+  for (i = 0; i + 4 <= num_pixels; i += 4) {
+    const uint8x16_t L = vreinterpretq_u8_u32(vld1q_u32(in + i - 1));
+    const uint8x16_t T = vreinterpretq_u8_u32(vld1q_u32(upper + i));
+    const uint8x16_t TL = vreinterpretq_u8_u32(vld1q_u32(upper + i - 1));
+    const uint8x16_t src = vreinterpretq_u8_u32(vld1q_u32(in + i));
+    const uint32x4_t sum_l = vpaddlq_u16(vpaddlq_u8(vabdq_u8(L, TL)));
+    const uint32x4_t sum_t = vpaddlq_u16(vpaddlq_u8(vabdq_u8(T, TL)));
+    const uint32x4_t use_top = vcleq_u32(sum_l, sum_t);
+    const uint8x16_t pred = vbslq_u8(vreinterpretq_u8_u32(use_top), T, L);
+    vst1q_u32(out + i, vreinterpretq_u32_u8(vsubq_u8(src, pred)));
+  }
+  if (i != num_pixels) {
+    VP8LPredictorsSub_C[11](in + i, upper + i, num_pixels - i, out + i);
+  }
+}
+
+static void PredictorSub12_NEON(const uint32_t* in, const uint32_t* upper,
+                                int num_pixels, uint32_t* WEBP_RESTRICT out) {
+  int i;
+  for (i = 0; i + 4 <= num_pixels; i += 4) {
+    const uint8x16_t L = vreinterpretq_u8_u32(vld1q_u32(in + i - 1));
+    const uint8x16_t T = vreinterpretq_u8_u32(vld1q_u32(upper + i));
+    const uint8x16_t TL = vreinterpretq_u8_u32(vld1q_u32(upper + i - 1));
+    const uint8x16_t src = vreinterpretq_u8_u32(vld1q_u32(in + i));
+    const int16x8_t lo = vreinterpretq_s16_u16(
+        vsubw_u8(vaddl_u8(vget_low_u8(L), vget_low_u8(T)), vget_low_u8(TL)));
+    const int16x8_t hi = vreinterpretq_s16_u16(
+        vsubw_u8(vaddl_u8(vget_high_u8(L), vget_high_u8(T)), vget_high_u8(TL)));
+    const uint8x16_t pred = vcombine_u8(vqmovun_s16(lo), vqmovun_s16(hi));
+    vst1q_u32(out + i, vreinterpretq_u32_u8(vsubq_u8(src, pred)));
+  }
+  if (i != num_pixels) {
+    VP8LPredictorsSub_C[12](in + i, upper + i, num_pixels - i, out + i);
+  }
+}
+
+static WEBP_INLINE int16x8_t AddHalfDiff_NEON(const uint8x8_t a,
+                                              const uint8x8_t b) {
+  const int16x8_t d = vreinterpretq_s16_u16(vsubl_u8(a, b));
+  const int16x8_t neg =
+      vreinterpretq_s16_u16(vshrq_n_u16(vreinterpretq_u16_s16(d), 15));
+  const int16x8_t half = vshrq_n_s16(vaddq_s16(d, neg), 1);
+  return vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(a)), half);
+}
+
+static void PredictorSub13_NEON(const uint32_t* in, const uint32_t* upper,
+                                int num_pixels, uint32_t* WEBP_RESTRICT out) {
+  int i;
+  for (i = 0; i + 4 <= num_pixels; i += 4) {
+    const uint8x16_t L = vreinterpretq_u8_u32(vld1q_u32(in + i - 1));
+    const uint8x16_t T = vreinterpretq_u8_u32(vld1q_u32(upper + i));
+    const uint8x16_t TL = vreinterpretq_u8_u32(vld1q_u32(upper + i - 1));
+    const uint8x16_t src = vreinterpretq_u8_u32(vld1q_u32(in + i));
+    const uint8x16_t ave = vhaddq_u8(L, T);
+    const int16x8_t lo = AddHalfDiff_NEON(vget_low_u8(ave), vget_low_u8(TL));
+    const int16x8_t hi = AddHalfDiff_NEON(vget_high_u8(ave), vget_high_u8(TL));
+    const uint8x16_t pred = vcombine_u8(vqmovun_s16(lo), vqmovun_s16(hi));
+    vst1q_u32(out + i, vreinterpretq_u32_u8(vsubq_u8(src, pred)));
+  }
+  if (i != num_pixels) {
+    VP8LPredictorsSub_C[13](in + i, upper + i, num_pixels - i, out + i);
+  }
+}
+
 //------------------------------------------------------------------------------
 // Entry point
 
@@ -264,6 +402,11 @@ WEBP_TSAN_IGNORE_FUNCTION void VP8LEncDspInitNEON(void) {
   VP8LTransformColor = TransformColor_NEON;
   VP8LCombinedShannonEntropy = CombinedShannonEntropy_NEON;
   VP8LGetCombinedEntropyUnrefined = GetCombinedEntropyUnrefined_NEON;
+  VP8LCollectColorBlueTransforms = CollectColorBlueTransforms_NEON;
+  VP8LCollectColorRedTransforms = CollectColorRedTransforms_NEON;
+  VP8LPredictorsSub[11] = PredictorSub11_NEON;
+  VP8LPredictorsSub[12] = PredictorSub12_NEON;
+  VP8LPredictorsSub[13] = PredictorSub13_NEON;
 }
 
 #else  // !WEBP_USE_NEON

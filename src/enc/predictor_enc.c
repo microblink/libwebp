@@ -22,10 +22,27 @@
 #include "src/dsp/lossless_common.h"
 #include "src/enc/vp8i_enc.h"
 #include "src/enc/vp8li_enc.h"
+#include "src/utils/thread_utils.h"
 #include "src/utils/utils.h"
 #include "src/webp/encode.h"
+
+#if defined(MB_WORKER_QOS) && defined(__APPLE__) && defined(WEBP_USE_THREAD)
+#include <pthread.h>
+#include <pthread/qos.h>
+#define MB_USE_WORKER_QOS
+#endif
 #include "src/webp/format_constants.h"
 #include "src/webp/types.h"
+
+#if defined(WEBP_USE_THREAD)
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/threading.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+#endif
 
 #define HISTO_SIZE (4 * 256)
 static const int64_t kSpatialPredictorBias = 15ll << LOG_2_PRECISION_BITS;
@@ -83,6 +100,27 @@ static WEBP_INLINE void UpdateHisto(uint32_t histo_argb[HISTO_SIZE],
                                     const uint32_t* const residuals, int max_x,
                                     uint32_t diff_mask) {
   int plane, x;
+  // One pass over the residuals for the usual masks: all planes, or RGB only
+  // (constant alpha).
+  if (diff_mask == 0xf) {
+    for (x = 0; x < max_x; ++x) {
+      const uint32_t r = residuals[x];
+      ++histo_argb[0 * 256 + (r >> 24)];
+      ++histo_argb[1 * 256 + ((r >> 16) & 0xff)];
+      ++histo_argb[2 * 256 + ((r >> 8) & 0xff)];
+      ++histo_argb[3 * 256 + (r & 0xff)];
+    }
+    return;
+  }
+  if (diff_mask == 0xe) {
+    for (x = 0; x < max_x; ++x) {
+      const uint32_t r = residuals[x];
+      ++histo_argb[1 * 256 + ((r >> 16) & 0xff)];
+      ++histo_argb[2 * 256 + ((r >> 8) & 0xff)];
+      ++histo_argb[3 * 256 + (r & 0xff)];
+    }
+    return;
+  }
   for (plane = 0; plane < 4; ++plane) {
     if ((diff_mask >> plane) & 1) {
       uint32_t* const histo = &histo_argb[plane * 256];
@@ -396,13 +434,11 @@ static WEBP_INLINE uint32_t* GetAccumulatedHisto(uint32_t* all_accumulated,
 
 // Find and store the best predictor for a tile at subsampling
 // 'subsampling_index'.
-static void GetBestPredictorForTile(const uint32_t* const all_argb,
-                                    int subsampling_index, int tile_x,
-                                    int tile_y, int tiles_per_row,
-                                    uint32_t* all_accumulated_argb,
-                                    uint32_t** const all_modes,
-                                    uint32_t* const all_pred_histos,
-                                    int min_mode, uint32_t diff_mask) {
+static void GetBestPredictorForTile(
+    const uint32_t* const all_argb, int subsampling_index, int tile_x,
+    int tile_y, int tiles_per_row, uint32_t* all_accumulated_argb,
+    uint32_t** const all_modes, uint32_t* const all_pred_histos, int min_mode,
+    uint32_t diff_mask, int first_tile_y) {
   uint32_t* const accumulated_argb =
       GetAccumulatedHisto(all_accumulated_argb, subsampling_index);
   uint32_t* const modes = all_modes[subsampling_index];
@@ -413,8 +449,9 @@ static void GetBestPredictorForTile(const uint32_t* const all_argb,
       (tile_x > 0) ? (modes[tile_y * tiles_per_row + tile_x - 1] >> 8) & 0xff
                    : 0xff;
   const int above_mode =
-      (tile_y > 0) ? (modes[(tile_y - 1) * tiles_per_row + tile_x] >> 8) & 0xff
-                   : 0xff;
+      (tile_y > first_tile_y)
+          ? (modes[(tile_y - 1) * tiles_per_row + tile_x] >> 8) & 0xff
+          : 0xff;
   int mode, plane;
   int64_t best_diff = WEBP_INT64_MAX;
   uint32_t best_mode = min_mode;
@@ -678,30 +715,151 @@ void VP8LOptimizeSampling(uint32_t* const image, int full_width,
 // When computing the residuals for a tile, the histogram of the above
 // super-tile is updated. If this super-tile is finished, its histogram is used
 // to update the histogram of the next super-tile and so on up to the max-tile.
-static void GetBestPredictorsAndSubSampling(
-    int width, int height, const int min_bits, const int max_bits,
-    uint32_t* const argb_scratch, const uint32_t* const argb,
-    int max_quantization, int exact, int used_subtract_green, int min_mode,
-    uint32_t diff_mask, const WebPPicture* const pic, int percent_range,
-    int* const percent, uint32_t** const all_modes, int* best_bits,
-    uint32_t** best_mode) {
+//------------------------------------------------------------------------------
+// Stripe runner (see MBStripeRunner in vp8li_enc.h).
+
+// Logical CPUs, i.e. how many stripe threads can run at once.
+static int MBNumCpus(void) {
+#if !defined(WEBP_USE_THREAD)
+  return 1;
+#elif defined(__EMSCRIPTEN__)
+  return emscripten_num_logical_cores();
+#elif defined(_WIN32)
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  return (int)info.dwNumberOfProcessors;
+#elif defined(_SC_NPROCESSORS_ONLN)
+  const long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return (n > 0 && n < 1024) ? (int)n : 1;
+#else
+  return 1;
+#endif
+}
+
+// Returns the next stripe index of the queue.
+static int MBTakeStripe(int* const next) {
+#if !defined(WEBP_USE_THREAD)
+  return (*next)++;
+#elif defined(_MSC_VER) && !defined(__clang__)
+  return (int)_InterlockedExchangeAdd((volatile long*)next, 1);
+#else
+  return __atomic_fetch_add(next, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+// Runs stripes from the queue until it is empty (worker hook; the calling
+// thread runs it too).
+static int MBStripeLoop(void* arg1, void* arg2) {
+  MBStripeRunner* const r = (MBStripeRunner*)arg1;
+  int ok = 1;
+#if defined(MB_USE_WORKER_QOS)
+  // Workers (arg2 != NULL) take the QoS class of the calling thread.
+  if (arg2 != NULL && (int)qos_class_self() != r->qos) {
+    (void)pthread_set_qos_class_self_np((qos_class_t)r->qos, 0);
+  }
+#else
+  (void)arg2;
+#endif
+  for (;;) {
+    const int i = MBTakeStripe(&r->next_stripe);
+    if (i >= r->num_stripes) break;
+    ok &= r->hook(r->stripes + (size_t)i * r->stripe_size, NULL);
+  }
+  return ok;
+}
+
+// Runs hook on every stripe, on the calling thread and on up to
+// min(stripes, CPUs) - 1 kept worker threads. Returns false if a hook did.
+int MBRunStripes(MBStripeRunner* const r, WebPWorkerHook hook,
+                 void* const stripes, size_t stripe_size, int num_stripes) {
+  const WebPWorkerInterface* const worker_interface = WebPGetWorkerInterface();
+  int num_workers, i, ok;
+  assert(num_stripes >= 1 && num_stripes <= MB_MAX_STRIPES);
+  if (r->max_threads == 0) {
+    const int cpus = MBNumCpus();
+    r->max_threads = (cpus < 1)                ? 1
+                     : (cpus > MB_MAX_STRIPES) ? MB_MAX_STRIPES
+                                               : cpus;
+  }
+  num_workers = GetMin(num_stripes, r->max_threads) - 1;
+  while (r->num_started < num_workers) {
+    WebPWorker* const worker = &r->workers[r->num_started + 1];
+    worker_interface->Init(worker);
+    if (!worker_interface->Reset(worker)) {
+      r->max_threads = r->num_started + 1;  // no more threads: run with fewer
+      break;
+    }
+    ++r->num_started;
+  }
+  if (num_workers > r->num_started) num_workers = r->num_started;
+  r->hook = hook;
+  r->stripes = (uint8_t*)stripes;
+  r->stripe_size = stripe_size;
+  r->num_stripes = num_stripes;
+  r->next_stripe = 0;
+#if defined(MB_USE_WORKER_QOS)
+  r->qos = (int)qos_class_self();
+#endif
+  for (i = 1; i <= num_workers; ++i) {
+    WebPWorker* const worker = &r->workers[i];
+    worker->hook = MBStripeLoop;
+    worker->data1 = r;
+    worker->data2 = worker;  // non-NULL: runs on a worker thread
+    worker_interface->Launch(worker);
+  }
+  ok = MBStripeLoop(r, NULL);
+  for (i = 1; i <= num_workers; ++i) {
+    ok &= worker_interface->Sync(&r->workers[i]);
+  }
+  return ok;
+}
+
+void MBStripeRunnerEnd(MBStripeRunner* const r) {
+  const WebPWorkerInterface* const worker_interface = WebPGetWorkerInterface();
+  int i;
+  for (i = 1; i <= r->num_started; ++i) worker_interface->End(&r->workers[i]);
+  r->num_started = 0;
+}
+
+//------------------------------------------------------------------------------
+// Predictor search over a range of tile rows.
+
+typedef struct {
+  int width, height, min_bits, max_bits;
+  const uint32_t* argb;
+  uint32_t* argb_scratch;
+  int max_quantization, exact, used_subtract_green, min_mode;
+  uint32_t diff_mask;
+  uint32_t** all_modes;
+  // Tile rows [tile_y_begin, tile_y_end) in min_bits tiles; tile_y_begin is a
+  // multiple of the max-tile size.
+  uint32_t tile_y_begin, tile_y_end;
+  // Residual histograms, accumulated histograms and predictor histograms.
+  uint32_t* raw_data;
+  // Progress reporting, only when pic != NULL (single range).
+  const WebPPicture* pic;
+  int percent_start, percent_range;
+  int* percent;
+} PredictorSearchRange;
+
+static int PredictorSearchRangeHook(void* arg1, void* arg2) {
+  const PredictorSearchRange* const r = (const PredictorSearchRange*)arg1;
+  const int width = r->width;
+  const int height = r->height;
+  const int min_bits = r->min_bits;
+  const int max_bits = r->max_bits;
+  const int min_mode = r->min_mode;
+  const uint32_t diff_mask = r->diff_mask;
   const uint32_t tiles_per_row = VP8LSubSampleSize(width, min_bits);
   const uint32_t tiles_per_col = VP8LSubSampleSize(height, min_bits);
-  int64_t best_cost;
   uint32_t subsampling_index;
   const uint32_t max_subsampling_index = max_bits - min_bits;
-  // Compute the needed memory size for residual histograms, accumulated
-  // residual histograms and predictor histograms.
   const int num_argb = (max_subsampling_index + 1) * kNumPredModes * HISTO_SIZE;
   const int num_accumulated_rgb = (max_subsampling_index + 1) * HISTO_SIZE;
-  const int num_predictors = (max_subsampling_index + 1) * kNumPredModes;
-  uint32_t* const raw_data = (uint32_t*)WebPSafeCalloc(
-      num_argb + num_accumulated_rgb + num_predictors, sizeof(uint32_t));
-  uint32_t* const all_argb = raw_data;
+  uint32_t* const all_argb = r->raw_data;
   uint32_t* const all_accumulated_argb = all_argb + num_argb;
   uint32_t* const all_pred_histos = all_accumulated_argb + num_accumulated_rgb;
   const int max_tile_size = 1 << max_subsampling_index;  // in tile size
-  int percent_start = *percent;
   // When using the residuals of a tile for its super-tiles, you can either:
   // - use each residual to update the histogram of the super-tile, with a cost
   //   of 4 * (1<<n)^2 increment operations (4 for the number of channels, and
@@ -715,23 +873,18 @@ static void GetBestPredictorsAndSubSampling(
       GetMax(GetMin(4, max_bits), min_bits) - min_bits;
   // Coordinates in the max-tile in tile units.
   uint32_t local_tile_x = 0, local_tile_y = 0;
-  uint32_t max_tile_x = 0, max_tile_y = 0;
-  uint32_t tile_x = 0, tile_y = 0;
+  uint32_t max_tile_x = 0, max_tile_y = r->tile_y_begin / max_tile_size;
+  uint32_t tile_x = 0, tile_y = r->tile_y_begin;
+  (void)arg2;
+  assert(r->tile_y_begin % max_tile_size == 0);
 
-  *best_bits = 0;
-  *best_mode = NULL;
-  if (raw_data == NULL) {
-    WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
-    return;
-  }
-
-  while (tile_y < tiles_per_col) {
+  while (tile_y < r->tile_y_end) {
     uint32_t s;
     int mode, plane;
     ComputeResidualsForTile(width, height, tile_x, tile_y, min_bits,
-                            update_up_to_index, all_argb, argb_scratch, argb,
-                            max_quantization, exact, used_subtract_green,
-                            min_mode, diff_mask);
+                            update_up_to_index, all_argb, r->argb_scratch,
+                            r->argb, r->max_quantization, r->exact,
+                            r->used_subtract_green, min_mode, diff_mask);
 
     // Update all the super-tiles that are complete.
     subsampling_index = 0;
@@ -742,8 +895,9 @@ static void GetBestPredictorsAndSubSampling(
           VP8LSubSampleSize(width, min_bits + subsampling_index);
       GetBestPredictorForTile(all_argb, subsampling_index, super_tile_x,
                               super_tile_y, super_tiles_per_row,
-                              all_accumulated_argb, all_modes, all_pred_histos,
-                              min_mode, diff_mask);
+                              all_accumulated_argb, r->all_modes,
+                              all_pred_histos, min_mode, diff_mask,
+                              (int)(r->tile_y_begin >> subsampling_index));
       if (subsampling_index == max_subsampling_index) break;
 
       // Update the following super-tile histogram if it has not been updated
@@ -824,13 +978,110 @@ static void GetBestPredictorsAndSubSampling(
     tile_x = max_tile_x * max_tile_size + local_tile_x;
     tile_y = max_tile_y * max_tile_size + local_tile_y;
 
-    if (tile_x == 0 &&
+    if (r->pic != NULL && tile_x == 0 &&
         !WebPReportProgress(
-            pic, percent_start + percent_range * tile_y / tiles_per_col,
-            percent)) {
-      WebPSafeFree(raw_data);
-      return;
+            r->pic,
+            r->percent_start + r->percent_range * tile_y / tiles_per_col,
+            r->percent)) {
+      return 0;
     }
+  }
+  return 1;
+}
+
+// Finds the best predictor for each tile, and the best subsampling (from
+// min_bits to max_bits) in one pass: tiles are visited in Z order inside
+// max-tiles, and each finished tile's histogram is used to update the
+// histogram of the next super-tile and so on up to the max-tile. With
+// num_stripes > 1 the tile rows are split into stripes searched in parallel.
+static void GetBestPredictorsAndSubSampling(
+    int width, int height, const int min_bits, const int max_bits,
+    uint32_t* const argb_scratch, const uint32_t* const argb,
+    int max_quantization, int exact, int used_subtract_green, int min_mode,
+    uint32_t diff_mask, const WebPPicture* const pic, int percent_range,
+    int* const percent, int num_stripes, MBStripeRunner* const runner,
+    uint32_t** const all_modes, int* best_bits, uint32_t** best_mode) {
+  const uint32_t max_subsampling_index = max_bits - min_bits;
+  const uint32_t max_tile_size = 1u << max_subsampling_index;
+  const uint32_t tiles_per_col = VP8LSubSampleSize(height, min_bits);
+  const int max_tile_rows = (int)VP8LSubSampleSize(height, max_bits);
+  // Compute the needed memory size for residual histograms, accumulated
+  // residual histograms and predictor histograms.
+  const int num_argb = (max_subsampling_index + 1) * kNumPredModes * HISTO_SIZE;
+  const int num_accumulated_rgb = (max_subsampling_index + 1) * HISTO_SIZE;
+  const int num_predictors = (max_subsampling_index + 1) * kNumPredModes;
+  const int raw_size = num_argb + num_accumulated_rgb + num_predictors;
+  // Scratch rows of ComputeResidualsForTile for the stripes after the first
+  // (the first one uses argb_scratch): 2 rows of uint32 pixels with an extra
+  // pixel each, plus 2 rows of bytes.
+  const int scratch_size =
+      (width + 1) * 2 +
+      (width * 2 + (int)sizeof(uint32_t) - 1) / (int)sizeof(uint32_t);
+  PredictorSearchRange ranges[MB_MAX_STRIPES];
+  uint32_t* mem;
+  uint32_t* all_accumulated_argb;
+  uint32_t* all_pred_histos;
+  uint32_t subsampling_index;
+  int64_t best_cost;
+  int i, ok;
+
+  *best_bits = 0;
+  *best_mode = NULL;
+  if (num_stripes > max_tile_rows) num_stripes = max_tile_rows;
+  if (num_stripes > MB_MAX_STRIPES) num_stripes = MB_MAX_STRIPES;
+  if (num_stripes < 1) num_stripes = 1;
+  mem =
+      (uint32_t*)WebPSafeCalloc((uint64_t)num_stripes * raw_size +
+                                    (uint64_t)(num_stripes - 1) * scratch_size,
+                                sizeof(*mem));
+  if (mem == NULL) {
+    WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
+    return;
+  }
+  for (i = 0; i < num_stripes; ++i) {
+    PredictorSearchRange* const r = &ranges[i];
+    const uint32_t end =
+        (uint32_t)(max_tile_rows * (i + 1) / num_stripes) * max_tile_size;
+    r->width = width;
+    r->height = height;
+    r->min_bits = min_bits;
+    r->max_bits = max_bits;
+    r->argb = argb;
+    r->argb_scratch = (i == 0) ? argb_scratch
+                               : mem + (size_t)num_stripes * raw_size +
+                                     (size_t)(i - 1) * scratch_size;
+    r->max_quantization = max_quantization;
+    r->exact = exact;
+    r->used_subtract_green = used_subtract_green;
+    r->min_mode = min_mode;
+    r->diff_mask = diff_mask;
+    r->all_modes = all_modes;
+    r->tile_y_begin =
+        (uint32_t)(max_tile_rows * i / num_stripes) * max_tile_size;
+    r->tile_y_end = (end < tiles_per_col) ? end : tiles_per_col;
+    r->raw_data = mem + (size_t)i * raw_size;
+    r->pic = (num_stripes == 1) ? pic : NULL;
+    r->percent_start = *percent;
+    r->percent_range = percent_range;
+    r->percent = percent;
+  }
+  if (num_stripes == 1) {
+    ok = PredictorSearchRangeHook(&ranges[0], NULL);
+  } else {
+    ok = MBRunStripes(runner, PredictorSearchRangeHook, ranges,
+                      sizeof(ranges[0]), num_stripes);
+  }
+  if (!ok) {
+    WebPSafeFree(mem);
+    return;
+  }
+
+  // Sum the accumulated and predictor histograms of the stripes.
+  all_accumulated_argb = mem + num_argb;
+  all_pred_histos = all_accumulated_argb + num_accumulated_rgb;
+  for (i = 1; i < num_stripes; ++i) {
+    VP8LAddVectorEq(ranges[i].raw_data + num_argb, all_accumulated_argb,
+                    num_accumulated_rgb + num_predictors);
   }
 
   // Figure out the best sampling.
@@ -854,8 +1105,13 @@ static void GetBestPredictorsAndSubSampling(
     }
   }
 
-  WebPSafeFree(raw_data);
+  WebPSafeFree(mem);
 
+  if (num_stripes > 1 &&
+      !WebPReportProgress(pic, *percent + percent_range, percent)) {
+    *best_bits = 0;
+    return;
+  }
   VP8LOptimizeSampling(*best_mode, width, height, *best_bits,
                        MAX_TRANSFORM_BITS, best_bits);
 }
@@ -869,8 +1125,8 @@ int VP8LResidualImage(int width, int height, int min_bits, int max_bits,
                       uint32_t* const argb_scratch, uint32_t* const image,
                       int near_lossless_quality, int exact,
                       int used_subtract_green, const WebPPicture* const pic,
-                      int percent_range, int* const percent,
-                      int* const best_bits) {
+                      int percent_range, int* const percent, int num_stripes,
+                      MBStripeRunner* const runner, int* const best_bits) {
   int percent_start = *percent;
   const int max_quantization = 1 << VP8LNearLosslessBits(near_lossless_quality);
   if (low_effort) {
@@ -909,7 +1165,8 @@ int VP8LResidualImage(int width, int height, int min_bits, int max_bits,
     GetBestPredictorsAndSubSampling(
         width, height, min_bits, max_bits, argb_scratch, argb, max_quantization,
         exact, used_subtract_green, min_mode, diff_mask, pic, percent_range,
-        percent, &modes[min_bits], best_bits, &best_mode);
+        percent, (max_quantization == 1) ? num_stripes : 1, runner,
+        &modes[min_bits], best_bits, &best_mode);
     if (*best_bits == 0) {
       WebPSafeFree(modes_raw);
       return 0;
@@ -1073,10 +1330,19 @@ static void GetBestGreenRedToBlue(const uint32_t* argb, int stride,
   // The delta that just found nothing, if any: repeating it would re-probe
   // the same eight points around the same centre for the same result.
   int skip_delta = -1;
+  // Points already probed in this call and their cost.
+  int seen_g[1 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
+  int seen_r[1 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
+  int64_t seen_cost[1 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
+  int num_seen;
   // Initial value at origin:
   int64_t best_diff = GetPredictionCostCrossColorBlue(
       argb, stride, tile_width, tile_height, prev_x, prev_y, green_to_blue_best,
       red_to_blue_best, accumulated_blue_histo);
+  seen_g[0] = 0;
+  seen_r[0] = 0;
+  seen_cost[0] = best_diff;
+  num_seen = 1;
   for (iter = 0; iter < iters; ++iter) {
     const int delta = delta_lut[iter];
     int axis;
@@ -1086,9 +1352,25 @@ static void GetBestGreenRedToBlue(const uint32_t* argb, int stride,
       const int green_to_blue_cur =
           offset[axis][0] * delta + green_to_blue_best;
       const int red_to_blue_cur = offset[axis][1] * delta + red_to_blue_best;
-      const int64_t cur_diff = GetPredictionCostCrossColorBlue(
-          argb, stride, tile_width, tile_height, prev_x, prev_y,
-          green_to_blue_cur, red_to_blue_cur, accumulated_blue_histo);
+      int64_t cur_diff;
+      int k;
+      for (k = 0; k < num_seen; ++k) {
+        if (seen_g[k] == green_to_blue_cur && seen_r[k] == red_to_blue_cur) {
+          break;
+        }
+      }
+      if (k < num_seen) {
+        cur_diff = seen_cost[k];
+      } else {
+        cur_diff = GetPredictionCostCrossColorBlue(
+            argb, stride, tile_width, tile_height, prev_x, prev_y,
+            green_to_blue_cur, red_to_blue_cur, accumulated_blue_histo);
+        assert(num_seen < 1 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters);
+        seen_g[num_seen] = green_to_blue_cur;
+        seen_r[num_seen] = red_to_blue_cur;
+        seen_cost[num_seen] = cur_diff;
+        ++num_seen;
+      }
       if (cur_diff < best_diff) {
         best_diff = cur_diff;
         green_to_blue_best = green_to_blue_cur;
@@ -1144,21 +1426,40 @@ static void CopyTileWithColorTransform(int xsize, int ysize, int tile_x,
   }
 }
 
-int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
-                            uint32_t* const argb, uint32_t* image,
-                            const WebPPicture* const pic, int percent_range,
-                            int* const percent, int* const best_bits) {
+typedef struct {
+  int width, height, bits, quality;
+  uint32_t* argb;
+  uint32_t* image;
+  int tile_y_begin, tile_y_end;  // in tiles
+  // Progress reporting, only when pic != NULL (single range).
+  const WebPPicture* pic;
+  int percent_start, percent_range;
+  int* percent;
+} CrossColorRange;
+
+// Searches and applies the colour transform of the tile rows
+// [tile_y_begin, tile_y_end). The running histograms and the neighbour
+// multipliers start empty at tile_y_begin, and the repeated-pixel test does not
+// look at pixels above it.
+static int CrossColorRangeHook(void* arg1, void* arg2) {
+  const CrossColorRange* const r = (const CrossColorRange*)arg1;
+  const int width = r->width;
+  const int height = r->height;
+  const int bits = r->bits;
+  uint32_t* const argb = r->argb;
+  uint32_t* const image = r->image;
   const int max_tile_size = 1 << bits;
   const int tile_xsize = VP8LSubSampleSize(width, bits);
   const int tile_ysize = VP8LSubSampleSize(height, bits);
-  int percent_start = *percent;
+  const int first_ix = r->tile_y_begin * max_tile_size * width;
   uint32_t accumulated_red_histo[256] = {0};
   uint32_t accumulated_blue_histo[256] = {0};
   int tile_x, tile_y;
   VP8LMultipliers prev_x, prev_y;
+  (void)arg2;
   MultipliersClear(&prev_y);
   MultipliersClear(&prev_x);
-  for (tile_y = 0; tile_y < tile_ysize; ++tile_y) {
+  for (tile_y = r->tile_y_begin; tile_y < r->tile_y_end; ++tile_y) {
     for (tile_x = 0; tile_x < tile_xsize; ++tile_x) {
       int y;
       const int tile_x_offset = tile_x * max_tile_size;
@@ -1166,11 +1467,11 @@ int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
       const int all_x_max = GetMin(tile_x_offset + max_tile_size, width);
       const int all_y_max = GetMin(tile_y_offset + max_tile_size, height);
       const int offset = tile_y * tile_xsize + tile_x;
-      if (tile_y != 0) {
+      if (tile_y != r->tile_y_begin) {
         ColorCodeToMultipliers(image[offset - tile_xsize], &prev_y);
       }
       prev_x = GetBestColorTransformForTile(
-          tile_x, tile_y, bits, prev_x, prev_y, quality, width, height,
+          tile_x, tile_y, bits, prev_x, prev_y, r->quality, width, height,
           accumulated_red_histo, accumulated_blue_histo, argb);
       image[offset] = MultipliersToColorCode(&prev_x);
       CopyTileWithColorTransform(width, height, tile_x_offset, tile_y_offset,
@@ -1182,10 +1483,12 @@ int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
         const int ix_end = ix + all_x_max - tile_x_offset;
         for (; ix < ix_end; ++ix) {
           const uint32_t pix = argb[ix];
-          if (ix >= 2 && pix == argb[ix - 2] && pix == argb[ix - 1]) {
+          if (ix >= first_ix + 2 && pix == argb[ix - 2] &&
+              pix == argb[ix - 1]) {
             continue;  // repeated pixels are handled by backward references
           }
-          if (ix >= width + 2 && argb[ix - 2] == argb[ix - width - 2] &&
+          if (ix >= first_ix + width + 2 &&
+              argb[ix - 2] == argb[ix - width - 2] &&
               argb[ix - 1] == argb[ix - width - 1] && pix == argb[ix - width]) {
             continue;  // repeated pixels are handled by backward references
           }
@@ -1194,12 +1497,53 @@ int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
         }
       }
     }
-    if (!WebPReportProgress(pic,
-                            percent_start + percent_range * tile_y / tile_ysize,
-                            percent)) {
+    if (r->pic != NULL &&
+        !WebPReportProgress(
+            r->pic, r->percent_start + r->percent_range * tile_y / tile_ysize,
+            r->percent)) {
       return 0;
     }
   }
+  return 1;
+}
+
+int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
+                            uint32_t* const argb, uint32_t* image,
+                            const WebPPicture* const pic, int percent_range,
+                            int* const percent, int num_stripes,
+                            MBStripeRunner* const runner,
+                            int* const best_bits) {
+  const int tile_ysize = VP8LSubSampleSize(height, bits);
+  CrossColorRange ranges[MB_MAX_STRIPES];
+  int i, ok;
+  if (num_stripes > tile_ysize) num_stripes = tile_ysize;
+  if (num_stripes > MB_MAX_STRIPES) num_stripes = MB_MAX_STRIPES;
+  if (num_stripes < 1) num_stripes = 1;
+  for (i = 0; i < num_stripes; ++i) {
+    CrossColorRange* const r = &ranges[i];
+    r->width = width;
+    r->height = height;
+    r->bits = bits;
+    r->quality = quality;
+    r->argb = argb;
+    r->image = image;
+    r->tile_y_begin = tile_ysize * i / num_stripes;
+    r->tile_y_end = tile_ysize * (i + 1) / num_stripes;
+    r->pic = (num_stripes == 1) ? pic : NULL;
+    r->percent_start = *percent;
+    r->percent_range = percent_range;
+    r->percent = percent;
+  }
+  if (num_stripes == 1) {
+    ok = CrossColorRangeHook(&ranges[0], NULL);
+  } else {
+    ok = MBRunStripes(runner, CrossColorRangeHook, ranges, sizeof(ranges[0]),
+                      num_stripes) &&
+         WebPReportProgress(
+             pic, *percent + percent_range * (tile_ysize - 1) / tile_ysize,
+             percent);
+  }
+  if (!ok) return 0;
   VP8LOptimizeSampling(image, width, height, bits, MAX_TRANSFORM_BITS,
                        best_bits);
   return 1;

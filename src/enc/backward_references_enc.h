@@ -16,6 +16,7 @@
 #include <assert.h>
 #include <stdlib.h>
 
+#include "src/utils/thread_utils.h"
 #include "src/webp/encode.h"
 #include "src/webp/format_constants.h"
 #include "src/webp/types.h"
@@ -23,6 +24,44 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// Worker threads for the striped predictor and cross-colour searches: started
+// on first use, kept until the encoder is deleted, taking stripes from a shared
+// queue. Which thread runs a stripe never changes the output. MB_MAX_STRIPES
+// and MB_STRIPE_TILE_ROWS can be set by the build; the output depends on them,
+// never on the thread count.
+#ifndef MB_MAX_STRIPES
+#define MB_MAX_STRIPES 8
+#endif
+// Tile rows per stripe of the predictor and cross-colour searches.
+#ifndef MB_STRIPE_TILE_ROWS
+#define MB_STRIPE_TILE_ROWS 8
+#endif
+
+typedef struct {
+  WebPWorker
+      workers[MB_MAX_STRIPES];  // [0] unused: the calling thread works too
+  int num_started;              // workers[1..num_started] have a thread
+  int max_threads;              // incl. the calling thread; 0 = not set
+  // Current job, set before the workers are launched.
+  WebPWorkerHook hook;
+  uint8_t* stripes;
+  size_t stripe_size;
+  int num_stripes;
+  int next_stripe;  // queue head
+#if defined(MB_WORKER_QOS) && defined(__APPLE__) && defined(WEBP_USE_THREAD)
+  int qos;  // QoS class of the calling thread, given to the workers
+#endif
+} MBStripeRunner;
+
+// Ends the worker threads of a runner.
+void MBStripeRunnerEnd(MBStripeRunner* const runner);
+
+// Runs hook on each of the num_stripes (<= MB_MAX_STRIPES) elements of
+// 'stripes' (stride stripe_size), on the calling thread and the runner's
+// threads. Returns false if a hook did.
+int MBRunStripes(MBStripeRunner* const runner, WebPWorkerHook hook,
+                 void* const stripes, size_t stripe_size, int num_stripes);
 
 // The maximum allowed limit is 11.
 #define MAX_COLOR_CACHE_BITS 10
@@ -231,7 +270,7 @@ WEBP_NODISCARD int VP8LGetBackwardReferences(
     int low_effort, int lz77_types_to_try, int cache_bits_max, int do_no_cache,
     const VP8LHashChain* const hash_chain, VP8LBackwardRefs* const refs,
     int* const cache_bits_best, const WebPPicture* const pic, int percent_range,
-    int* const percent);
+    int* const percent, MBStripeRunner* const runner);
 
 #ifdef __cplusplus
 }
