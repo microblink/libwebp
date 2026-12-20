@@ -43,6 +43,12 @@ config_setting(
     },
 )
 
+# Set by the emsdk wasm_cc_binary transition for simd = "simd128" and "relaxed_simd".
+config_setting(
+    name = "wasm_simd",
+    values = {"features": "wasm_simd"},
+)
+
 config_setting(
     name = "msvc_x86_64",
     constraint_values = ["@platforms//cpu:x86_64"],
@@ -237,6 +243,18 @@ WEBP_SRCS = [
     ],
     ":cpu_wasm": [],  # not sure why wasm doesn't use default
     "//conditions:default": [],
+}) + select({
+    # wasm SIMD builds also compile the SSE4.1 code (see WEBP_COPTS); not AVX2, wasm SIMD is 128-bit.
+    ":wasm_simd": [
+        "src/dsp/alpha_processing_sse41.c",
+        "src/dsp/dec_sse41.c",
+        "src/dsp/enc_sse41.c",
+        "src/dsp/lossless_enc_sse41.c",
+        "src/dsp/lossless_sse41.c",
+        "src/dsp/upsampling_sse41.c",
+        "src/dsp/yuv_sse41.c",
+    ],
+    "//conditions:default": [],
 })
 
 WEBP_COPTS = select({
@@ -248,6 +266,10 @@ WEBP_COPTS = select({
     ":msvc_x86_64": [],
     "@platforms//cpu:x86_64": ["-msse4.1"],
     ":cpu_wasm": [],  # not sure why wasm doesn't use default
+    "//conditions:default": [],
+}) + select({
+    # wasm SIMD builds compile the SSE2/SSE4.1 code, which Emscripten maps to SIMD128.
+    ":wasm_simd": ["-msse2", "-msse4.1"],
     "//conditions:default": [],
 })
 
@@ -280,6 +302,31 @@ WEBP_IOS_DEFINES = select({
     "//conditions:default": [],
 })
 
+# Lossless encoder settings for Android and wasm (see src/enc/histogram_enc.c and vp8l_enc.c): histogram clustering
+# and colour-cache search as on iOS, the histogram remap in smaller chunks (same output), and more, smaller stripes for
+# big.LITTLE CPUs and browser thread pools.
+WEBP_ANDROID_WASM_SETTINGS = [
+    "MB_COMBINE_COST_FACTOR_MAX=1",
+    "MB_CACHE_SEARCH_TOP=3",
+    "MB_REMAP_TILES_PER_CHUNK=2",
+    "MB_MAX_STRIPES=64",
+    "MB_STRIPE_TILE_ROWS=2",
+]
+
+# Lossless cross-colour search on all platforms (see src/enc/predictor_enc.c): from 2 MP up it scores every 4th row of
+# a tile, and starts from the neighbouring tiles' multipliers.
+WEBP_CC_DEFINES = [
+    "MB_CC_ROW_STEP=4",
+    "MB_CC_WARM_SKIP_R=2",
+    "MB_CC_WARM_SKIP_B=2",
+]
+
+WEBP_ANDROID_WASM_DEFINES = select({
+    "@platforms//os:android": WEBP_ANDROID_WASM_SETTINGS,
+    ":cpu_wasm": WEBP_ANDROID_WASM_SETTINGS,
+    "//conditions:default": [],
+})
+
 WEBP_THREAD_LINKOPTS = select({
     "@platforms//os:linux": ["-pthread"],
     "//conditions:default": [],
@@ -300,7 +347,7 @@ cc_library(
     copts = WEBP_COPTS + WEBP_OPT_COPTS,
     includes = ["src"],
     linkopts = WEBP_THREAD_LINKOPTS,
-    local_defines = WEBP_DEFINES + WEBP_THREAD_DEFINES + WEBP_IOS_DEFINES,
+    local_defines = WEBP_DEFINES + WEBP_THREAD_DEFINES + WEBP_IOS_DEFINES + WEBP_ANDROID_WASM_DEFINES + WEBP_CC_DEFINES,
     textual_hdrs = ["src/dsp/cpu.c"],
     visibility = ["//visibility:public"],
 )

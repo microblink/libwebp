@@ -826,7 +826,8 @@ static int CacheBitsGroupHook(void* arg1, void* arg2) {
 }
 
 // Number of largest cache sizes CalculateBestCacheSize() tries besides 0 (no
-// cache); all of them unless the build sets fewer.
+// cache); the build can lower it from all of them. Camera photos pick 0 or one
+// of the largest sizes.
 #ifndef MB_CACHE_SEARCH_TOP
 #define MB_CACHE_SEARCH_TOP MAX_COLOR_CACHE_BITS
 #endif
@@ -1050,18 +1051,22 @@ WEBP_NODISCARD static int GetBackwardReferences(
     if ((lz77_types_to_try & lz77_type) == 0) continue;
     switch (lz77_type) {
       case kLZ77RLE:
-        res = BackwardReferencesRle(width, height, argb, 0, refs_tmp);
+        res = MB_TIMED(MB_PH_REFS_RLE,
+                       BackwardReferencesRle(width, height, argb, 0, refs_tmp));
         break;
       case kLZ77Standard:
         // Compute LZ77 with no cache (0 bits), as the ideal LZ77 with a color
         // cache is not that different in practice.
-        res = BackwardReferencesLz77(width, height, argb, 0, hash_chain,
-                                     refs_tmp);
+        res = MB_TIMED(MB_PH_REFS_LZ77,
+                       BackwardReferencesLz77(width, height, argb, 0,
+                                              hash_chain, refs_tmp));
         break;
       case kLZ77Box:
         if (!VP8LHashChainInit(&hash_chain_box, width * height)) goto Error;
-        res = BackwardReferencesLz77Box(width, height, argb, 0, hash_chain,
-                                        &hash_chain_box, refs_tmp);
+        res = MB_TIMED(MB_PH_REFS_LZ77,
+                       BackwardReferencesLz77Box(width, height, argb, 0,
+                                                 hash_chain, &hash_chain_box,
+                                                 refs_tmp));
         break;
       default:
         assert(0);
@@ -1076,12 +1081,15 @@ WEBP_NODISCARD static int GetBackwardReferences(
 
       if (i == 0) {
         // Try with a color cache.
-        if (!CalculateBestCacheSize(argb, quality, refs_tmp, &cache_bits,
-                                    runner)) {
+        if (!MB_TIMED_CPU(MB_PH_REFS_CACHE, MB_PH_CPU_CACHE,
+                      CalculateBestCacheSize(argb, quality, refs_tmp,
+                                             &cache_bits, runner))) {
           goto Error;
         }
         if (cache_bits > 0) {
-          if (!BackwardRefsWithLocalCache(argb, cache_bits, refs_tmp)) {
+          if (!MB_TIMED(MB_PH_REFS_LOCALCACHE,
+                        BackwardRefsWithLocalCache(argb, cache_bits,
+                                                   refs_tmp))) {
             goto Error;
           }
         }
@@ -1090,15 +1098,20 @@ WEBP_NODISCARD static int GetBackwardReferences(
       if (i == 0 && do_no_cache && cache_bits == 0) {
         // No need to re-compute bit_cost as it was computed at i == 1.
       } else {
-        VP8LHistogramCreate(histo, refs_tmp, cache_bits);
-        bit_cost = VP8LHistogramEstimateBits(histo);
+        MB_TIMED_VOID(MB_PH_REFS_COST, {
+          VP8LHistogramCreate(histo, refs_tmp, cache_bits);
+          bit_cost = VP8LHistogramEstimateBits(histo);
+        });
       }
 
       if (bit_cost < bit_costs_best[i]) {
         if (i == 1) {
           // Do not swap as the full cache analysis would have the wrong
           // VP8LBackwardRefs to start with.
-          if (!BackwardRefsClone(refs_tmp, &refs[1])) goto Error;
+          if (!MB_TIMED(MB_PH_REFS_CLONE,
+                        BackwardRefsClone(refs_tmp, &refs[1]))) {
+            goto Error;
+          }
         } else {
           BackwardRefsSwap(refs_tmp, &refs[0]);
         }
@@ -1122,9 +1135,10 @@ WEBP_NODISCARD static int GetBackwardReferences(
           (lz77_types_best[i] == kLZ77Standard) ? hash_chain : &hash_chain_box;
       const int cache_bits = (i == 1) ? 0 : *cache_bits_best;
       uint64_t bit_cost_trace;
-      if (!VP8LBackwardReferencesTraceBackwards(width, height, argb, cache_bits,
-                                                hash_chain_tmp, &refs[i],
-                                                refs_tmp)) {
+      if (!MB_TIMED(MB_PH_REFS_TRACE,
+                    VP8LBackwardReferencesTraceBackwards(
+                        width, height, argb, cache_bits, hash_chain_tmp,
+                        &refs[i], refs_tmp))) {
         goto Error;
       }
       VP8LHistogramCreate(histo, refs_tmp, cache_bits);
@@ -1134,13 +1148,16 @@ WEBP_NODISCARD static int GetBackwardReferences(
       }
     }
 
-    BackwardReferences2DLocality(width, &refs[i]);
+    MB_TIMED_VOID(MB_PH_REFS_LOCALITY,
+                  BackwardReferences2DLocality(width, &refs[i]));
 
     if (i == 1 && lz77_types_best[0] == lz77_types_best[1] &&
         *cache_bits_best == 0) {
       // If the best cache size is 0 and we have the same best LZ77, just copy
       // the data over and stop here.
-      if (!BackwardRefsClone(&refs[1], &refs[0])) goto Error;
+      if (!MB_TIMED(MB_PH_REFS_CLONE, BackwardRefsClone(&refs[1], &refs[0]))) {
+        goto Error;
+      }
       break;
     }
   }

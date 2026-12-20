@@ -434,11 +434,14 @@ static WEBP_INLINE uint32_t* GetAccumulatedHisto(uint32_t* all_accumulated,
 
 // Find and store the best predictor for a tile at subsampling
 // 'subsampling_index'.
-static void GetBestPredictorForTile(
-    const uint32_t* const all_argb, int subsampling_index, int tile_x,
-    int tile_y, int tiles_per_row, uint32_t* all_accumulated_argb,
-    uint32_t** const all_modes, uint32_t* const all_pred_histos, int min_mode,
-    uint32_t diff_mask, int first_tile_y) {
+static void GetBestPredictorForTile(const uint32_t* const all_argb,
+                                    int subsampling_index, int tile_x,
+                                    int tile_y, int tiles_per_row,
+                                    uint32_t* all_accumulated_argb,
+                                    uint32_t** const all_modes,
+                                    uint32_t* const all_pred_histos,
+                                    int min_mode, uint32_t diff_mask,
+                                    int first_tile_y) {
   uint32_t* const accumulated_argb =
       GetAccumulatedHisto(all_accumulated_argb, subsampling_index);
   uint32_t* const modes = all_modes[subsampling_index];
@@ -753,7 +756,8 @@ static int MBStripeLoop(void* arg1, void* arg2) {
   MBStripeRunner* const r = (MBStripeRunner*)arg1;
   int ok = 1;
 #if defined(MB_USE_WORKER_QOS)
-  // Workers (arg2 != NULL) take the QoS class of the calling thread.
+  // Workers (arg2 != NULL) take the QoS class of the calling thread, so the
+  // scheduler treats the stripes alike.
   if (arg2 != NULL && (int)qos_class_self() != r->qos) {
     (void)pthread_set_qos_class_self_np((qos_class_t)r->qos, 0);
   }
@@ -789,6 +793,13 @@ int MBRunStripes(MBStripeRunner* const r, WebPWorkerHook hook,
       r->max_threads = r->num_started + 1;  // no more threads: run with fewer
       break;
     }
+#ifdef WEBP_USE_THREAD
+    if (worker->impl == NULL) {  // no thread available, it would run inline:
+      worker_interface->End(worker);  // stop asking for more
+      r->max_threads = r->num_started + 1;
+      break;
+    }
+#endif
     ++r->num_started;
   }
   if (num_workers > r->num_started) num_workers = r->num_started;
@@ -893,11 +904,11 @@ static int PredictorSearchRangeHook(void* arg1, void* arg2) {
       const uint32_t super_tile_y = tile_y >> subsampling_index;
       const uint32_t super_tiles_per_row =
           VP8LSubSampleSize(width, min_bits + subsampling_index);
-      GetBestPredictorForTile(all_argb, subsampling_index, super_tile_x,
-                              super_tile_y, super_tiles_per_row,
-                              all_accumulated_argb, r->all_modes,
-                              all_pred_histos, min_mode, diff_mask,
-                              (int)(r->tile_y_begin >> subsampling_index));
+      GetBestPredictorForTile(
+          all_argb, subsampling_index, super_tile_x, super_tile_y,
+          super_tiles_per_row, all_accumulated_argb, r->all_modes,
+          all_pred_histos, min_mode, diff_mask,
+          (int)(r->tile_y_begin >> subsampling_index));
       if (subsampling_index == max_subsampling_index) break;
 
       // Update the following super-tile histogram if it has not been updated
@@ -1015,8 +1026,8 @@ static void GetBestPredictorsAndSubSampling(
   // (the first one uses argb_scratch): 2 rows of uint32 pixels with an extra
   // pixel each, plus 2 rows of bytes.
   const int scratch_size =
-      (width + 1) * 2 +
-      (width * 2 + (int)sizeof(uint32_t) - 1) / (int)sizeof(uint32_t);
+      (width + 1) * 2 + (width * 2 + (int)sizeof(uint32_t) - 1) /
+                            (int)sizeof(uint32_t);
   PredictorSearchRange ranges[MB_MAX_STRIPES];
   uint32_t* mem;
   uint32_t* all_accumulated_argb;
@@ -1030,10 +1041,9 @@ static void GetBestPredictorsAndSubSampling(
   if (num_stripes > max_tile_rows) num_stripes = max_tile_rows;
   if (num_stripes > MB_MAX_STRIPES) num_stripes = MB_MAX_STRIPES;
   if (num_stripes < 1) num_stripes = 1;
-  mem =
-      (uint32_t*)WebPSafeCalloc((uint64_t)num_stripes * raw_size +
-                                    (uint64_t)(num_stripes - 1) * scratch_size,
-                                sizeof(*mem));
+  mem = (uint32_t*)WebPSafeCalloc(
+      (uint64_t)num_stripes * raw_size + (uint64_t)(num_stripes - 1) * scratch_size,
+      sizeof(*mem));
   if (mem == NULL) {
     WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
     return;
@@ -1047,9 +1057,10 @@ static void GetBestPredictorsAndSubSampling(
     r->min_bits = min_bits;
     r->max_bits = max_bits;
     r->argb = argb;
-    r->argb_scratch = (i == 0) ? argb_scratch
-                               : mem + (size_t)num_stripes * raw_size +
-                                     (size_t)(i - 1) * scratch_size;
+    r->argb_scratch =
+        (i == 0) ? argb_scratch
+                 : mem + (size_t)num_stripes * raw_size +
+                       (size_t)(i - 1) * scratch_size;
     r->max_quantization = max_quantization;
     r->exact = exact;
     r->used_subtract_green = used_subtract_green;
@@ -1125,8 +1136,9 @@ int VP8LResidualImage(int width, int height, int min_bits, int max_bits,
                       uint32_t* const argb_scratch, uint32_t* const image,
                       int near_lossless_quality, int exact,
                       int used_subtract_green, const WebPPicture* const pic,
-                      int percent_range, int* const percent, int num_stripes,
-                      MBStripeRunner* const runner, int* const best_bits) {
+                      int percent_range, int* const percent,
+                      int num_stripes, MBStripeRunner* const runner,
+                      int* const best_bits) {
   int percent_start = *percent;
   const int max_quantization = 1 << VP8LNearLosslessBits(near_lossless_quality);
   if (low_effort) {
@@ -1251,7 +1263,34 @@ static void GetBestGreenToRed(const uint32_t* argb, int stride, int tile_width,
   int64_t best_diff = GetPredictionCostCrossColorRed(
       argb, stride, tile_width, tile_height, prev_x, prev_y, green_to_red_best,
       accumulated_red_histo);
-  for (iter = 0; iter < kMaxIters; ++iter) {
+  int iter0 = 0;
+#ifndef MB_CC_WARM_SKIP_R
+#define MB_CC_WARM_SKIP_R 0
+#endif
+#if MB_CC_WARM_SKIP_R > 0
+  {
+    // Also try the neighbours' multipliers; when one of them
+    // (or 0 matching them) wins, skip the first coarse iterations.
+    const int cand[2] = {(int8_t)prev_x.green_to_red,
+                         (int8_t)prev_y.green_to_red};
+    int k;
+    for (k = 0; k < 2; ++k) {
+      int64_t d;
+      if (cand[k] == 0 || (k == 1 && cand[1] == cand[0])) continue;
+      d = GetPredictionCostCrossColorRed(argb, stride, tile_width, tile_height,
+                                         prev_x, prev_y, cand[k],
+                                         accumulated_red_histo);
+      if (d < best_diff) {
+        best_diff = d;
+        green_to_red_best = cand[k];
+      }
+    }
+    if (green_to_red_best == cand[0] || green_to_red_best == cand[1]) {
+      iter0 = MB_CC_WARM_SKIP_R;
+    }
+  }
+#endif
+  for (iter = iter0; iter < kMaxIters; ++iter) {
     // ColorTransformDelta is a 3.5 bit fixed point, so 32 is equal to
     // one in color computation. Having initial delta here as 1 is sufficient
     // to explore the range of (-2, 2).
@@ -1331,9 +1370,10 @@ static void GetBestGreenRedToBlue(const uint32_t* argb, int stride,
   // the same eight points around the same centre for the same result.
   int skip_delta = -1;
   // Points already probed in this call and their cost.
-  int seen_g[1 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
-  int seen_r[1 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
-  int64_t seen_cost[1 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
+  int seen_g[3 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
+  int seen_r[3 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
+  int64_t seen_cost[3 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters];
+  int iter0 = 0;
   int num_seen;
   // Initial value at origin:
   int64_t best_diff = GetPredictionCostCrossColorBlue(
@@ -1343,7 +1383,39 @@ static void GetBestGreenRedToBlue(const uint32_t* argb, int stride,
   seen_r[0] = 0;
   seen_cost[0] = best_diff;
   num_seen = 1;
-  for (iter = 0; iter < iters; ++iter) {
+#ifndef MB_CC_WARM_SKIP_B
+#define MB_CC_WARM_SKIP_B 0
+#endif
+#if MB_CC_WARM_SKIP_B > 0
+  {
+    const int cg[2] = {(int8_t)prev_x.green_to_blue, (int8_t)prev_y.green_to_blue};
+    const int cr[2] = {(int8_t)prev_x.red_to_blue, (int8_t)prev_y.red_to_blue};
+    int k;
+    for (k = 0; k < 2; ++k) {
+      int64_t d;
+      if (cg[k] == 0 && cr[k] == 0) continue;
+      if (k == 1 && cg[1] == cg[0] && cr[1] == cr[0]) continue;
+      d = GetPredictionCostCrossColorBlue(argb, stride, tile_width,
+                                          tile_height, prev_x, prev_y, cg[k],
+                                          cr[k], accumulated_blue_histo);
+      seen_g[num_seen] = cg[k];
+      seen_r[num_seen] = cr[k];
+      seen_cost[num_seen] = d;
+      ++num_seen;
+      if (d < best_diff) {
+        best_diff = d;
+        green_to_blue_best = cg[k];
+        red_to_blue_best = cr[k];
+      }
+    }
+    for (k = 0; k < 2; ++k) {
+      if (green_to_blue_best == cg[k] && red_to_blue_best == cr[k]) {
+        iter0 = MB_CC_WARM_SKIP_B;
+      }
+    }
+  }
+#endif
+  for (iter = iter0; iter < iters; ++iter) {
     const int delta = delta_lut[iter];
     int axis;
     if (delta == skip_delta) continue;
@@ -1365,7 +1437,8 @@ static void GetBestGreenRedToBlue(const uint32_t* argb, int stride,
         cur_diff = GetPredictionCostCrossColorBlue(
             argb, stride, tile_width, tile_height, prev_x, prev_y,
             green_to_blue_cur, red_to_blue_cur, accumulated_blue_histo);
-        assert(num_seen < 1 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters);
+        assert(num_seen <
+               3 + kGreenRedToBlueNumAxis * kGreenRedToBlueMaxIters);
         seen_g[num_seen] = green_to_blue_cur;
         seen_r[num_seen] = red_to_blue_cur;
         seen_cost[num_seen] = cur_diff;
@@ -1404,11 +1477,22 @@ static VP8LMultipliers GetBestColorTransformForTile(
   const uint32_t* const tile_argb =
       argb + tile_y_offset * xsize + tile_x_offset;
   VP8LMultipliers best_tx;
+#ifndef MB_CC_ROW_STEP
+#define MB_CC_ROW_STEP 1
+#endif
+#ifndef MB_CC_ROW_STEP_MIN_PIXELS
+#define MB_CC_ROW_STEP_MIN_PIXELS (2000 * 1000)
+#endif
+  // Small pictures keep every row: few rows per tile make the choice noisy.
+  const int step = ((uint64_t)xsize * ysize >= MB_CC_ROW_STEP_MIN_PIXELS)
+                       ? MB_CC_ROW_STEP
+                       : 1;
+  const int rows = (tile_height + step - 1) / step;
   MultipliersClear(&best_tx);
 
-  GetBestGreenToRed(tile_argb, xsize, tile_width, tile_height, prev_x, prev_y,
+  GetBestGreenToRed(tile_argb, xsize * step, tile_width, rows, prev_x, prev_y,
                     quality, accumulated_red_histo, &best_tx);
-  GetBestGreenRedToBlue(tile_argb, xsize, tile_width, tile_height, prev_x,
+  GetBestGreenRedToBlue(tile_argb, xsize * step, tile_width, rows, prev_x,
                         prev_y, quality, accumulated_blue_histo, &best_tx);
   return best_tx;
 }

@@ -18,6 +18,12 @@
 #include "src/webp/config.h"
 #endif
 
+// Emscripten has threads only in builds with -pthread.
+#if defined(WEBP_USE_THREAD) && defined(__EMSCRIPTEN__) && \
+    !defined(__EMSCRIPTEN_PTHREADS__)
+#undef WEBP_USE_THREAD
+#endif
+
 #include "src/utils/bounds_safety.h"
 #include "src/webp/types.h"
 

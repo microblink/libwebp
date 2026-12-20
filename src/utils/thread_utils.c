@@ -235,9 +235,20 @@ WEBP_NODISCARD static int Reset(WebPWorker* const worker) {
     if (pthread_mutex_lock(&impl->mutex)) {
       ok = 0;
     } else {
-      ok = !pthread_create(&impl->thread, NULL, ThreadLoop, worker);
-      if (ok) worker->status = OK;
+      const int created =
+          !pthread_create(&impl->thread, NULL, ThreadLoop, worker);
+      if (created) worker->status = OK;  // under the lock, as before
       pthread_mutex_unlock(&impl->mutex);
+      if (!created) {
+        // No thread available (e.g. a full wasm pool): run the jobs on the
+        // calling thread instead. The output is the same.
+        pthread_mutex_destroy(&impl->mutex);
+        pthread_cond_destroy(&impl->condition);
+        WebPSafeFree(impl);
+        worker->impl = NULL;
+        worker->status = OK;
+        return 1;
+      }
     }
     if (!ok) {
       pthread_mutex_destroy(&impl->mutex);
@@ -265,6 +276,10 @@ static void Execute(WebPWorker* const worker) {
 
 static void Launch(WebPWorker* const worker) {
 #ifdef WEBP_USE_THREAD
+  if (worker->impl == NULL) {  // no thread: run on the calling thread
+    Execute(worker);
+    return;
+  }
   ChangeState(worker, WORK);
 #else
   Execute(worker);
@@ -281,6 +296,8 @@ static void End(WebPWorker* const worker) {
     pthread_cond_destroy(&impl->condition);
     WebPSafeFree(impl);
     worker->impl = NULL;
+  } else {
+    worker->status = NOT_OK;
   }
 #else
   worker->status = NOT_OK;

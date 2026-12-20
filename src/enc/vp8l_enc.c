@@ -32,9 +32,51 @@
 #include "src/webp/format_constants.h"
 #include "src/webp/types.h"
 
+#if defined(MB_PHASE_TIMING)
+// Optional wall time per lossless encoding step (enum and macros in
+// backward_references_enc.h), summed over all encodes until
+// MBWebPPhaseReset(); read with MBWebPPhase*() (declared by the caller).
+#include <time.h>
+static const char* const kMBPhaseNames[MB_PH_NUM] = {
+  "analyze", "init", "copy", "subgreen", "predict", "cross", "hashchain",
+  "refs", "histo", "huffman", "store", "image", "stream",
+  "refs.rle", "refs.lz77", "refs.cache", "refs.localcache", "refs.cost",
+  "refs.trace", "refs.locality", "refs.clone",
+  "histo.alloc", "histo.build", "histo.entropybin", "histo.stochastic",
+  "histo.greedy", "histo.smallmerge", "histo.copy", "histo.remap",
+  "remap.rowbuild", "remap.search", "remap.add", "cnt.tiles_x_x1e-6", "cnt.rows_x1e-6",
+  "cnt.clusters_x1e-6", "cpu.predict", "cpu.cross", "cpu.cache", "cpu.remap"};
+static uint64_t mb_phase_ns[MB_PH_NUM];
+static int mb_phase_encodes;
+uint64_t MBNowNs(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+void MBPhaseAdd(int phase, uint64_t start) {
+  __atomic_fetch_add(&mb_phase_ns[phase], MBNowNs() - start, __ATOMIC_RELAXED);
+}
+uint64_t MBCpuNs(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+void MBPhaseCount(int phase, uint64_t n) {
+  __atomic_fetch_add(&mb_phase_ns[phase], n, __ATOMIC_RELAXED);
+}
+int MBWebPPhaseCount(void) { return MB_PH_NUM; }
+const char* MBWebPPhaseName(int i) { return kMBPhaseNames[i]; }
+double MBWebPPhaseMs(int i) { return (double)mb_phase_ns[i] / 1e6; }
+int MBWebPEncodeCount(void) { return mb_phase_encodes; }
+void MBWebPPhaseReset(void) {
+  memset(mb_phase_ns, 0, sizeof(mb_phase_ns));
+  mb_phase_encodes = 0;
+}
+#endif
+
 #define MAX_HUFFMAN_BITS (MIN_HUFFMAN_BITS + (1 << NUM_HUFFMAN_BITS) - 1)
 // Most histogram tiles the encoder aims for; the build can raise it (the
-// format allows more).
+// format allows more), so that large images keep smaller tiles.
 #ifndef MB_MAX_HUFF_IMAGE_SIZE
 #define MB_MAX_HUFF_IMAGE_SIZE MAX_HUFF_IMAGE_SIZE
 #endif
@@ -1071,8 +1113,9 @@ WEBP_NODISCARD static int EncodeImageInternal(
 
   percent_range = remaining_percent / 5;
   if (need_hash_chain &&
-      !VP8LHashChainFill(hash_chain, quality, argb, width, height, low_effort,
-                         pic, percent_range, percent)) {
+      !MB_TIMED(MB_PH_HASHCHAIN,
+                VP8LHashChainFill(hash_chain, quality, argb, width, height,
+                                  low_effort, pic, percent_range, percent))) {
     goto Error;
   }
   percent_start += percent_range;
@@ -1097,11 +1140,13 @@ WEBP_NODISCARD static int EncodeImageInternal(
     int i_percent_range = i_remaining_percent / 4;
     i_remaining_percent -= i_percent_range;
 
-    if (!VP8LGetBackwardReferences(width, height, argb, quality, low_effort,
-                                   sub_config->lz77, cache_bits_init,
-                                   sub_config->do_no_cache, hash_chain,
-                                   &refs_array[0], &cache_bits_best, pic,
-                                   i_percent_range, percent, runner)) {
+    if (!MB_TIMED(MB_PH_REFS,
+                  VP8LGetBackwardReferences(
+                      width, height, argb, quality, low_effort,
+                      sub_config->lz77, cache_bits_init,
+                      sub_config->do_no_cache, hash_chain, &refs_array[0],
+                      &cache_bits_best, pic, i_percent_range, percent,
+                      runner))) {
       goto Error;
     }
 
@@ -1118,10 +1163,12 @@ WEBP_NODISCARD static int EncodeImageInternal(
       // Build histogram image and symbols from backward references.
       i_percent_range = i_remaining_percent / 3;
       i_remaining_percent -= i_percent_range;
-      if (!VP8LGetHistoImageSymbols(
-              width, height, &refs_array[i_cache], quality, method,
-              histogram_bits, cache_bits_tmp, &histogram_image, histogram_argb,
-              pic, i_percent_range, percent, runner)) {
+      if (!MB_TIMED(MB_PH_HISTO,
+                    VP8LGetHistoImageSymbols(
+                        width, height, &refs_array[i_cache], quality, method,
+                        histogram_bits, cache_bits_tmp, &histogram_image,
+                        histogram_argb, pic, i_percent_range, percent,
+                        runner))) {
         goto Error;
       }
       // Create Huffman bit lengths and codes for each histogram image.
@@ -1130,7 +1177,9 @@ WEBP_NODISCARD static int EncodeImageInternal(
       huffman_codes = (HuffmanTreeCode*)WebPSafeCalloc(bit_array_size,
                                                        sizeof(*huffman_codes));
       if (huffman_codes == NULL ||
-          !GetHuffBitLengthsAndCodes(histogram_image, huffman_codes)) {
+          !MB_TIMED(MB_PH_HUFFMAN,
+                    GetHuffBitLengthsAndCodes(histogram_image,
+                                              huffman_codes))) {
         WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
         goto Error;
       }
@@ -1195,8 +1244,10 @@ WEBP_NODISCARD static int EncodeImageInternal(
       }
       // Store actual literals.
       hdr_size_tmp = (int)(VP8LBitWriterNumBytes(bw) - init_byte_position);
-      if (!StoreImageToBitMask(bw, width, histogram_bits, &refs_array[i_cache],
-                               histogram_argb, huffman_codes, pic)) {
+      if (!MB_TIMED(MB_PH_STORE,
+                    StoreImageToBitMask(bw, width, histogram_bits,
+                                        &refs_array[i_cache], histogram_argb,
+                                        huffman_codes, pic))) {
         goto Error;
       }
       // Keep track of the smallest image so far.
@@ -1252,9 +1303,7 @@ static int SearchStripes(const VP8LEncoder* const enc, int low_effort,
     return 1;
   }
   stripes = rows / MB_STRIPE_TILE_ROWS;
-  return (stripes < 1)                ? 1
-         : (stripes > MB_MAX_STRIPES) ? MB_MAX_STRIPES
-                                      : stripes;
+  return (stripes < 1) ? 1 : (stripes > MB_MAX_STRIPES) ? MB_MAX_STRIPES : stripes;
 }
 
 static void ApplySubtractGreen(VP8LEncoder* const enc, int width, int height,
@@ -1278,13 +1327,14 @@ WEBP_NODISCARD static int ApplyPredictFilter(
       max_bits - 2 * (enc->config->method > 4 ? enc->config->method - 4 : 0),
       MIN_TRANSFORM_BITS, MAX_TRANSFORM_BITS, MAX_PREDICTOR_IMAGE_SIZE);
 
-  if (!VP8LResidualImage(
-          width, height, min_bits, max_bits, low_effort, enc->argb,
-          enc->argb_scratch, enc->transform_data, near_lossless_strength,
-          enc->config->exact, used_subtract_green, enc->pic, percent_range / 2,
-          percent,
-          SearchStripes(enc, low_effort, VP8LSubSampleSize(height, max_bits)),
-          &enc->stripe_runner, best_bits)) {
+  if (!VP8LResidualImage(width, height, min_bits, max_bits, low_effort,
+                         enc->argb, enc->argb_scratch, enc->transform_data,
+                         near_lossless_strength, enc->config->exact,
+                         used_subtract_green, enc->pic, percent_range / 2,
+                         percent,
+                         SearchStripes(enc, low_effort,
+                                       VP8LSubSampleSize(height, max_bits)),
+                         &enc->stripe_runner, best_bits)) {
     return 0;
   }
   VP8LPutBits(bw, TRANSFORM_PRESENT, 1);
@@ -1304,11 +1354,12 @@ WEBP_NODISCARD static int ApplyCrossColorFilter(
     int* const best_bits) {
   const int min_bits = enc->cross_color_transform_bits;
 
-  if (!VP8LColorSpaceTransform(
-          width, height, min_bits, quality, enc->argb, enc->transform_data,
-          enc->pic, percent_range / 2, percent,
-          SearchStripes(enc, low_effort, VP8LSubSampleSize(height, min_bits)),
-          &enc->stripe_runner, best_bits)) {
+  if (!VP8LColorSpaceTransform(width, height, min_bits, quality, enc->argb,
+                               enc->transform_data, enc->pic, percent_range / 2,
+                               percent,
+                               SearchStripes(enc, low_effort,
+                                             VP8LSubSampleSize(height, min_bits)),
+                               &enc->stripe_runner, best_bits)) {
     return 0;
   }
   VP8LPutBits(bw, TRANSFORM_PRESENT, 1);
@@ -1643,6 +1694,10 @@ WEBP_NODISCARD static int EncodePalette(VP8LBitWriter* const bw, int low_effort,
 // -----------------------------------------------------------------------------
 // VP8LEncoder
 
+#ifndef MB_MIN_THREAD_PIXELS
+#define MB_MIN_THREAD_PIXELS (96 * 96)
+#endif
+
 WEBP_NODISCARD static VP8LEncoder* VP8LEncoderNew(
     const WebPConfig* const config, const WebPPicture* const picture) {
   VP8LEncoder* const enc = (VP8LEncoder*)WebPSafeCalloc(1ULL, sizeof(*enc));
@@ -1653,6 +1708,12 @@ WEBP_NODISCARD static VP8LEncoder* VP8LEncoderNew(
   enc->config = config;
   enc->pic = picture;
   enc->argb_content = kEncoderNone;
+  // Small images: the striped searches run on the calling thread (same stripes,
+  // same output). Starting threads costs more than it saves there, most of all
+  // when a wasm pool has no free worker.
+  if ((uint64_t)picture->width * picture->height < MB_MIN_THREAD_PIXELS) {
+    enc->stripe_runner.max_threads = 1;
+  }
 
   VP8LEncDspInit();
 
@@ -1810,22 +1871,25 @@ WEBP_NODISCARD static int EncodeStreamHook(void* input, void* data2) {
     // In case image is not packed.
     if (enc->argb_content != kEncoderNearLossless &&
         enc->argb_content != kEncoderPalette) {
-      if (!MakeInputImageCopy(enc)) goto Error;
+      if (!MB_TIMED(MB_PH_COPY, MakeInputImageCopy(enc))) goto Error;
     }
 
     // -------------------------------------------------------------------------
     // Apply transforms and write transform data.
 
     if (enc->use_subtract_green) {
-      ApplySubtractGreen(enc, enc->current_width, height, bw);
+      MB_TIMED_VOID(MB_PH_SUBGREEN,
+                    ApplySubtractGreen(enc, enc->current_width, height, bw));
     }
 
     if (enc->use_predict) {
       percent_range = remaining_percent / 3;
-      if (!ApplyPredictFilter(enc, enc->current_width, height, quality,
-                              low_effort, enc->use_subtract_green, bw,
-                              percent_range, &percent,
-                              &predictor_transform_bits)) {
+      if (!MB_TIMED_CPU(MB_PH_PREDICT, MB_PH_CPU_PREDICT,
+                    ApplyPredictFilter(enc, enc->current_width, height,
+                                       quality, low_effort,
+                                       enc->use_subtract_green, bw,
+                                       percent_range, &percent,
+                                       &predictor_transform_bits))) {
         goto Error;
       }
       remaining_percent -= percent_range;
@@ -1833,9 +1897,11 @@ WEBP_NODISCARD static int EncodeStreamHook(void* input, void* data2) {
 
     if (enc->use_cross_color) {
       percent_range = remaining_percent / 2;
-      if (!ApplyCrossColorFilter(enc, enc->current_width, height, quality,
-                                 low_effort, bw, percent_range, &percent,
-                                 &cross_color_transform_bits)) {
+      if (!MB_TIMED_CPU(MB_PH_CROSS, MB_PH_CPU_CROSS,
+                    ApplyCrossColorFilter(enc, enc->current_width, height,
+                                          quality, low_effort, bw,
+                                          percent_range, &percent,
+                                          &cross_color_transform_bits))) {
         goto Error;
       }
       remaining_percent -= percent_range;
@@ -1845,7 +1911,7 @@ WEBP_NODISCARD static int EncodeStreamHook(void* input, void* data2) {
 
     // -------------------------------------------------------------------------
     // Encode and write the transformed image.
-    if (!EncodeImageInternal(
+    if (!MB_TIMED(MB_PH_IMAGE, EncodeImageInternal(
             bw, enc->argb, &enc->hash_chain, enc->refs, enc->current_width,
             height, quality, config->method, &crunch_configs[idx],
             &enc->cache_bits, enc->histo_bits, byte_position, &hdr_size,
@@ -1853,7 +1919,7 @@ WEBP_NODISCARD static int EncodeStreamHook(void* input, void* data2) {
             (config->image_hint == WEBP_HINT_PHOTO && config->method > 0 &&
              config->thread_level > 0)
                 ? &enc->stripe_runner
-                : NULL)) {
+                : NULL))) {
       goto Error;
     }
 
@@ -1921,9 +1987,11 @@ int VP8LEncodeStream(const WebPConfig* const config,
   }
 
   // Analyze image (entropy, num_palettes etc)
-  if (!EncoderAnalyze(enc_main, crunch_configs, &num_crunch_configs_main,
-                      &red_and_blue_transformed_always_zero) ||
-      !EncoderInit(enc_main)) {
+  if (!MB_TIMED(MB_PH_ANALYZE,
+                EncoderAnalyze(enc_main, crunch_configs,
+                               &num_crunch_configs_main,
+                               &red_and_blue_transformed_always_zero)) ||
+      !MB_TIMED(MB_PH_INIT, EncoderInit(enc_main))) {
     WebPEncodingSetError(picture, VP8_ENC_ERROR_OUT_OF_MEMORY);
     goto Error;
   }
@@ -2108,7 +2176,12 @@ int VP8LEncodeImage(const WebPConfig* const config,
   if (!WebPReportProgress(picture, 2, &percent)) goto UserAbort;
 
   // Encode main image stream.
-  if (!VP8LEncodeStream(config, picture, &bw)) goto Error;
+#if defined(MB_PHASE_TIMING)
+  ++mb_phase_encodes;
+#endif
+  if (!MB_TIMED(MB_PH_STREAM, VP8LEncodeStream(config, picture, &bw))) {
+    goto Error;
+  }
 
   if (!WebPReportProgress(picture, 99, &percent)) goto UserAbort;
 
