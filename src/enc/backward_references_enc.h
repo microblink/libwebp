@@ -25,11 +25,10 @@
 extern "C" {
 #endif
 
-// Worker threads for the striped predictor and cross-colour searches: started
-// on first use, kept until the encoder is deleted, taking stripes from a shared
-// queue. Which thread runs a stripe never changes the output. MB_MAX_STRIPES
-// and MB_STRIPE_TILE_ROWS can be set by the build; the output depends on them,
-// never on the thread count.
+// Worker threads for the striped predictor and cross-colour searches: started on first use, kept until the encoder
+// is deleted, taking stripes from a shared queue. Which thread runs a stripe never changes the output.
+// MB_MAX_STRIPES and MB_STRIPE_TILE_ROWS can be set by the build (e.g. smaller stripes where the cores differ in
+// speed); the output depends on them, never on the thread count.
 #ifndef MB_MAX_STRIPES
 #define MB_MAX_STRIPES 8
 #endif
@@ -39,20 +38,65 @@ extern "C" {
 #endif
 
 typedef struct {
-  WebPWorker
-      workers[MB_MAX_STRIPES];  // [0] unused: the calling thread works too
-  int num_started;              // workers[1..num_started] have a thread
-  int max_threads;              // incl. the calling thread; 0 = not set
+  WebPWorker workers[MB_MAX_STRIPES];  // [0] unused: the calling thread works too
+  int num_started;                     // workers[1..num_started] have a thread
+  int max_threads;                     // incl. the calling thread; 0 = not set
   // Current job, set before the workers are launched.
   WebPWorkerHook hook;
   uint8_t* stripes;
   size_t stripe_size;
   int num_stripes;
-  int next_stripe;  // queue head
+  int next_stripe;                     // queue head
 #if defined(MB_WORKER_QOS) && defined(__APPLE__) && defined(WEBP_USE_THREAD)
-  int qos;  // QoS class of the calling thread, given to the workers
+  int qos;                             // QoS class of the calling thread, given to the workers
 #endif
 } MBStripeRunner;
+
+#if defined(MB_PHASE_TIMING)
+// Optional per-step wall time of the lossless encoder (see vp8l_enc.c).
+enum {
+  MB_PH_ANALYZE, MB_PH_INIT, MB_PH_COPY, MB_PH_SUBGREEN, MB_PH_PREDICT,
+  MB_PH_CROSS, MB_PH_HASHCHAIN, MB_PH_REFS, MB_PH_HISTO, MB_PH_HUFFMAN,
+  MB_PH_STORE, MB_PH_IMAGE, MB_PH_STREAM,
+  MB_PH_REFS_RLE, MB_PH_REFS_LZ77, MB_PH_REFS_CACHE, MB_PH_REFS_LOCALCACHE,
+  MB_PH_REFS_COST, MB_PH_REFS_TRACE, MB_PH_REFS_LOCALITY, MB_PH_REFS_CLONE,
+  MB_PH_HISTO_ALLOC, MB_PH_HISTO_BUILD, MB_PH_HISTO_ENTROPYBIN,
+  MB_PH_HISTO_STOCHASTIC, MB_PH_HISTO_GREEDY, MB_PH_HISTO_SMALLMERGE,
+  MB_PH_HISTO_COPY, MB_PH_HISTO_REMAP,
+  MB_PH_REMAP_ROWBUILD, MB_PH_REMAP_SEARCH, MB_PH_REMAP_ADD,
+  MB_PH_CNT_TILES_X, MB_PH_CNT_ROWS, MB_PH_CNT_CLUSTERS,
+  MB_PH_CPU_PREDICT, MB_PH_CPU_CROSS, MB_PH_CPU_CACHE, MB_PH_CPU_REMAP,
+  MB_PH_NUM
+};
+uint64_t MBNowNs(void);
+void MBPhaseAdd(int phase, uint64_t start);
+void MBPhaseCount(int phase, uint64_t n);
+uint64_t MBCpuNs(void);
+#define MB_TIMED_CPU(ph, cph, expr)            \
+  ({                                           \
+    const uint64_t mb_c0_ = MBCpuNs();         \
+    const __typeof__(expr) mb_rc_ = MB_TIMED(ph, expr); \
+    MBPhaseCount((cph), MBCpuNs() - mb_c0_);   \
+    mb_rc_;                                    \
+  })
+#define MB_TIMED(ph, expr)                     \
+  ({                                           \
+    const uint64_t mb_t0_ = MBNowNs();         \
+    const __typeof__(expr) mb_r_ = (expr);     \
+    MBPhaseAdd((ph), mb_t0_);                  \
+    mb_r_;                                     \
+  })
+#define MB_TIMED_VOID(ph, stmt)                \
+  do {                                         \
+    const uint64_t mb_t0_ = MBNowNs();         \
+    stmt;                                      \
+    MBPhaseAdd((ph), mb_t0_);                  \
+  } while (0)
+#else
+#define MB_TIMED_CPU(ph, cph, expr) (expr)
+#define MB_TIMED(ph, expr) (expr)
+#define MB_TIMED_VOID(ph, stmt) stmt
+#endif
 
 // Ends the worker threads of a runner.
 void MBStripeRunnerEnd(MBStripeRunner* const runner);
@@ -62,6 +106,7 @@ void MBStripeRunnerEnd(MBStripeRunner* const runner);
 // threads. Returns false if a hook did.
 int MBRunStripes(MBStripeRunner* const runner, WebPWorkerHook hook,
                  void* const stripes, size_t stripe_size, int num_stripes);
+
 
 // The maximum allowed limit is 11.
 #define MAX_COLOR_CACHE_BITS 10

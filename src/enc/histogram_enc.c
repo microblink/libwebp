@@ -1098,6 +1098,11 @@ static int RemapChunkHook(void* arg1, void* arg2) {
   return 1;
 }
 
+// Fewest histogram tiles per parallel chunk of HistogramRemapStreaming().
+#ifndef MB_REMAP_TILES_PER_CHUNK
+#define MB_REMAP_TILES_PER_CHUNK 8
+#endif
+
 WEBP_NODISCARD static int HistogramRemapStreaming(
     int xsize, int histogram_bits, int histo_xsize, int histo_ysize,
     int cache_bits, const VP8LBackwardRefs* const refs,
@@ -1108,7 +1113,7 @@ WEBP_NODISCARD static int HistogramRemapStreaming(
   const int out_size = clusters->size;
   int* const best = (int*)WebPSafeMalloc(histo_xsize, sizeof(*best));
   RemapChunk chunks[MB_MAX_STRIPES];
-  int num_chunks = (runner != NULL) ? histo_xsize / 8 : 1;
+  int num_chunks = (runner != NULL) ? histo_xsize / MB_REMAP_TILES_PER_CHUNK : 1;
   int x = 0, y = 0, ty, k;
   VP8LRefsCursor c;
   if (row_histos == NULL || best == NULL) {
@@ -1127,6 +1132,11 @@ WEBP_NODISCARD static int HistogramRemapStreaming(
   }
 
   assert(histogram_bits > 0);
+#if defined(MB_PHASE_TIMING)
+  MBPhaseCount(MB_PH_CNT_TILES_X, (uint64_t)histo_xsize);
+  MBPhaseCount(MB_PH_CNT_ROWS, (uint64_t)histo_ysize);
+  MBPhaseCount(MB_PH_CNT_CLUSTERS, (uint64_t)out_size);
+#endif
   VP8LHistogramSetClear(out);
   out->size = out_size;
   c = VP8LRefsCursorInit(refs);
@@ -1141,6 +1151,9 @@ WEBP_NODISCARD static int HistogramRemapStreaming(
       }
       continue;
     }
+#if defined(MB_PHASE_TIMING)
+    uint64_t mb_t0 = MBNowNs();
+#endif
     VP8LHistogramSetClear(row_histos);
     while (VP8LRefsCursorOk(&c) && y < y_end) {
       while (VP8LRefsCursorOk(&c) && x < xsize) {
@@ -1155,12 +1168,20 @@ WEBP_NODISCARD static int HistogramRemapStreaming(
         ++y;
       }
     }
+#if defined(MB_PHASE_TIMING)
+    MBPhaseAdd(MB_PH_REMAP_ROWBUILD, mb_t0);
+    mb_t0 = MBNowNs();
+#endif
     if (num_chunks == 1) {
       (void)RemapChunkHook(&chunks[0], NULL);
     } else {
       (void)MBRunStripes(runner, RemapChunkHook, chunks, sizeof(chunks[0]),
                          num_chunks);
     }
+#if defined(MB_PHASE_TIMING)
+    MBPhaseAdd(MB_PH_REMAP_SEARCH, mb_t0);
+    mb_t0 = MBNowNs();
+#endif
     for (tx = 0; tx < histo_xsize; ++tx) {
       const int i = ty * histo_xsize + tx;
       if (best[tx] < 0) {
@@ -1174,6 +1195,9 @@ WEBP_NODISCARD static int HistogramRemapStreaming(
       HistogramAdd(row_histos->histograms[tx], out->histograms[best[tx]],
                    out->histograms[best[tx]]);
     }
+#if defined(MB_PHASE_TIMING)
+    MBPhaseAdd(MB_PH_REMAP_ADD, mb_t0);
+#endif
   }
   assert(!VP8LRefsCursorOk(&c));
 
@@ -1192,7 +1216,7 @@ static int32_t GetCombineCostFactor(int histo_size, int quality) {
     if (quality <= 50) combine_cost_factor /= 2;
   }
 #if defined(MB_COMBINE_COST_FACTOR_MAX)
-  // Set by the build: upper bound of the factor.
+  // Set by the build: merge similar-entropy histograms at least this eagerly.
   if (combine_cost_factor > MB_COMBINE_COST_FACTOR_MAX) {
     combine_cost_factor = MB_COMBINE_COST_FACTOR_MAX;
   }
@@ -1214,7 +1238,8 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
       histogram_bits ? VP8LSubSampleSize(ysize, histogram_bits) : 1;
   const int image_histo_raw_size = histo_xsize * histo_ysize;
   VP8LHistogramSet* image_histo =
-      VP8LAllocateHistogramSet(image_histo_raw_size, cache_bits);
+      MB_TIMED(MB_PH_HISTO_ALLOC,
+               VP8LAllocateHistogramSet(image_histo_raw_size, cache_bits));
   VP8LHistogram* tmp_histo = NULL;
   VP8LHistogramSet* clusters = NULL;
   VP8LHistogramSet* out_histo = NULL;
@@ -1231,8 +1256,10 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
   }
 
   // Construct the histograms directly into image_histo and analyze in-place.
-  HistogramBuild(xsize, histogram_bits, refs, image_histo);
-  HistogramAnalyzeInPlace(image_histo);
+  MB_TIMED_VOID(MB_PH_HISTO_BUILD, {
+    HistogramBuild(xsize, histogram_bits, refs, image_histo);
+    HistogramAnalyzeInPlace(image_histo);
+  });
   entropy_combine =
       (image_histo->size > entropy_combine_num_bins * 2) && (quality < 100);
 
@@ -1245,10 +1272,13 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
       goto Error;
     }
 
-    HistogramAnalyzeEntropyBin(image_histo, low_effort);
-    // Collapse histograms with similar entropy.
-    HistogramCombineEntropyBin(image_histo, tmp_histo, entropy_combine_num_bins,
-                               combine_cost_factor, low_effort);
+    MB_TIMED_VOID(MB_PH_HISTO_ENTROPYBIN, {
+      HistogramAnalyzeEntropyBin(image_histo, low_effort);
+      // Collapse histograms with similar entropy.
+      HistogramCombineEntropyBin(image_histo, tmp_histo,
+                                 entropy_combine_num_bins, combine_cost_factor,
+                                 low_effort);
+    });
   }
 
   // Don't combine the histograms using stochastic and greedy heuristics for
@@ -1259,12 +1289,14 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
         (int)(1 + DivRound(quality * quality * quality * (MAX_HISTO_GREEDY - 1),
                            100 * 100 * 100));
     int do_greedy;
-    if (!HistogramCombineStochastic(image_histo, threshold_size, &do_greedy)) {
+    if (!MB_TIMED(MB_PH_HISTO_STOCHASTIC,
+                  HistogramCombineStochastic(image_histo, threshold_size,
+                                             &do_greedy))) {
       WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
       goto Error;
     }
     if (do_greedy) {
-      if (!HistogramCombineGreedy(image_histo)) {
+      if (!MB_TIMED(MB_PH_HISTO_GREEDY, HistogramCombineGreedy(image_histo))) {
         WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
         goto Error;
       }
@@ -1274,6 +1306,9 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
   // Merging 2..MAX_HISTO_GREEDY clusters to 1 omits the histogram_image
   // sub-stream (~33 header bits for k=2, ~48+3*k for k>=3, plus ~0.25 bits
   // per tile) and skips HistogramRemapStreaming().
+#if defined(MB_PHASE_TIMING)
+  const uint64_t mb_smallmerge_t0 = MBNowNs();
+#endif
   if (image_histo->size >= 2 && image_histo->size <= MAX_HISTO_GREEDY) {
     const int k = image_histo->size;
     const uint64_t himg_overhead =
@@ -1309,6 +1344,9 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
     }
   }
 
+#if defined(MB_PHASE_TIMING)
+  MBPhaseAdd(MB_PH_HISTO_SMALLMERGE, mb_smallmerge_t0);
+#endif
   // Compact surviving clusters and release the full tile set before remapping.
   out_size = image_histo->size;
   assert(out_size >= 1);
@@ -1317,9 +1355,11 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
     WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
     goto Error;
   }
-  for (i = 0; i < out_size; ++i) {
-    HistogramCopy(image_histo->histograms[i], out_histo->histograms[i]);
-  }
+  MB_TIMED_VOID(MB_PH_HISTO_COPY, {
+    for (i = 0; i < out_size; ++i) {
+      HistogramCopy(image_histo->histograms[i], out_histo->histograms[i]);
+    }
+  });
   if (out_size == 1) {
     for (i = 0; i < image_histo_raw_size; ++i) {
       histogram_symbols[i] = 0;
@@ -1335,9 +1375,11 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
     clusters = out_histo;
     out_histo = VP8LAllocateHistogramSet(out_size, cache_bits);
     if (out_histo == NULL ||
-        !HistogramRemapStreaming(xsize, histogram_bits, histo_xsize,
-                                 histo_ysize, cache_bits, refs, clusters,
-                                 out_histo, histogram_symbols, runner)) {
+        !MB_TIMED_CPU(MB_PH_HISTO_REMAP, MB_PH_CPU_REMAP,
+                  HistogramRemapStreaming(xsize, histogram_bits, histo_xsize,
+                                          histo_ysize, cache_bits, refs,
+                                          clusters, out_histo,
+                                          histogram_symbols, runner))) {
       WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
       goto Error;
     }

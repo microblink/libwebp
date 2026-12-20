@@ -229,6 +229,12 @@ static WEBP_INLINE int _mm256_cvtsi256_si32(__m256i a) {
 #endif
 #endif
 
+// Emscripten has threads only in builds with -pthread.
+#if defined(WEBP_USE_THREAD) && defined(__EMSCRIPTEN__) && \
+    !defined(__EMSCRIPTEN_PTHREADS__)
+#undef WEBP_USE_THREAD
+#endif
+
 #if defined(WEBP_USE_THREAD)
 #if defined(_WIN32)
 #include <windows.h>
