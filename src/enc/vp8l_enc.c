@@ -33,6 +33,11 @@
 #include "src/webp/types.h"
 
 #define MAX_HUFFMAN_BITS (MIN_HUFFMAN_BITS + (1 << NUM_HUFFMAN_BITS) - 1)
+// Most histogram tiles the encoder aims for; the build can raise it (the
+// format allows more).
+#ifndef MB_MAX_HUFF_IMAGE_SIZE
+#define MB_MAX_HUFF_IMAGE_SIZE MAX_HUFF_IMAGE_SIZE
+#endif
 // Empirical value for which it becomes too computationally expensive to
 // compute the best predictor image.
 #define MAX_PREDICTOR_IMAGE_SIZE (1 << 14)
@@ -105,12 +110,62 @@ static WEBP_INLINE uint8_t HashPix(uint32_t pix) {
 // Sets *red_and_blue_transformed_always_zero to 1 if the red and blue
 // components are always zero after applying the best transform
 // (*min_entropy_ix).
+// Histograms of the rows [y_begin, y_end) for AnalyzeEntropy. A range starts
+// from the last pixel and the row before it, as the single loop does.
+typedef struct {
+  const uint32_t* argb;
+  int width, argb_stride, y_begin, y_end;
+  Histograms* histo;
+} AnalyzeRange;
+
+static int AnalyzeRangeHook(void* arg1, void* arg2) {
+  const AnalyzeRange* const r = (const AnalyzeRange*)arg1;
+  Histograms* const histo = r->histo;
+  const int width = r->width;
+  int x, y;
+  const uint32_t* prev_row =
+      (r->y_begin > 0) ? r->argb + (r->y_begin - 1) * r->argb_stride : NULL;
+  const uint32_t* curr_row = r->argb + r->y_begin * r->argb_stride;
+  // Skip the first pixel of the image.
+  uint32_t pix_prev = (r->y_begin > 0) ? prev_row[width - 1] : r->argb[0];
+  (void)arg2;
+  for (y = r->y_begin; y < r->y_end; ++y) {
+    for (x = 0; x < width; ++x) {
+      const uint32_t pix = curr_row[x];
+      const uint32_t pix_diff = VP8LSubPixels(pix, pix_prev);
+      pix_prev = pix;
+      if ((pix_diff == 0) || (prev_row != NULL && pix == prev_row[x])) {
+        continue;
+      }
+      AddSingle(pix, histo->category[kHistoAlpha], histo->category[kHistoRed],
+                histo->category[kHistoGreen], histo->category[kHistoBlue]);
+      AddSingle(pix_diff, histo->category[kHistoAlphaPred],
+                histo->category[kHistoRedPred],
+                histo->category[kHistoGreenPred],
+                histo->category[kHistoBluePred]);
+      AddSingleSubGreen(pix, histo->category[kHistoRedSubGreen],
+                        histo->category[kHistoBlueSubGreen]);
+      AddSingleSubGreen(pix_diff, histo->category[kHistoRedPredSubGreen],
+                        histo->category[kHistoBluePredSubGreen]);
+      {
+        // Approximate the palette by the entropy of the multiplicative hash.
+        const uint8_t hash = HashPix(pix);
+        ++histo->category[kHistoPalette][hash];
+      }
+    }
+    prev_row = curr_row;
+    curr_row += r->argb_stride;
+  }
+  return 1;
+}
+
 WEBP_NODISCARD static int AnalyzeEntropy(
     const uint32_t* argb, int width, int height, int argb_stride,
     int use_palette, int palette_size, const uint32_t* const palette_sorted,
     int transform_bits, EntropyIx* const min_entropy_ix,
     int* const red_and_blue_always_zero,
-    int* const red_and_blue_transformed_always_zero) {
+    int* const red_and_blue_transformed_always_zero,
+    MBStripeRunner* const runner) {
   int i;
   Histograms* histo;
 
@@ -129,39 +184,35 @@ WEBP_NODISCARD static int AnalyzeEntropy(
     return 1;
   }
 
-  histo = (Histograms*)WebPSafeCalloc(1, sizeof(*histo));
-  if (histo == NULL) return 0;
   {
-    int x, y;
-    const uint32_t* prev_row = NULL;
-    const uint32_t* curr_row = argb;
-    uint32_t pix_prev = argb[0];  // Skip the first pixel.
-    for (y = 0; y < height; ++y) {
-      for (x = 0; x < width; ++x) {
-        const uint32_t pix = curr_row[x];
-        const uint32_t pix_diff = VP8LSubPixels(pix, pix_prev);
-        pix_prev = pix;
-        if ((pix_diff == 0) || (prev_row != NULL && pix == prev_row[x])) {
-          continue;
-        }
-        AddSingle(pix, histo->category[kHistoAlpha], histo->category[kHistoRed],
-                  histo->category[kHistoGreen], histo->category[kHistoBlue]);
-        AddSingle(pix_diff, histo->category[kHistoAlphaPred],
-                  histo->category[kHistoRedPred],
-                  histo->category[kHistoGreenPred],
-                  histo->category[kHistoBluePred]);
-        AddSingleSubGreen(pix, histo->category[kHistoRedSubGreen],
-                          histo->category[kHistoBlueSubGreen]);
-        AddSingleSubGreen(pix_diff, histo->category[kHistoRedPredSubGreen],
-                          histo->category[kHistoBluePredSubGreen]);
-        {
-          // Approximate the palette by the entropy of the multiplicative hash.
-          const uint8_t hash = HashPix(pix);
-          ++histo->category[kHistoPalette][hash];
+    // Up to MB_MAX_STRIPES row ranges with a runner, one otherwise.
+    AnalyzeRange ranges[MB_MAX_STRIPES];
+    int num_ranges = (runner != NULL) ? height / 64 : 1;
+    int k;
+    if (num_ranges < 1) num_ranges = 1;
+    if (num_ranges > MB_MAX_STRIPES) num_ranges = MB_MAX_STRIPES;
+    histo = (Histograms*)WebPSafeCalloc(num_ranges, sizeof(*histo));
+    if (histo == NULL) return 0;
+    for (k = 0; k < num_ranges; ++k) {
+      ranges[k].argb = argb;
+      ranges[k].width = width;
+      ranges[k].argb_stride = argb_stride;
+      ranges[k].y_begin = height * k / num_ranges;
+      ranges[k].y_end = height * (k + 1) / num_ranges;
+      ranges[k].histo = &histo[k];
+    }
+    if (num_ranges == 1) {
+      (void)AnalyzeRangeHook(&ranges[0], NULL);
+    } else {
+      (void)MBRunStripes(runner, AnalyzeRangeHook, ranges, sizeof(ranges[0]),
+                         num_ranges);
+      for (k = 1; k < num_ranges; ++k) {
+        int c;
+        for (c = 0; c < kHistoTotal; ++c) {
+          VP8LAddVectorEq(histo[k].category[c], histo[0].category[c],
+                          NUM_BUCKETS);
         }
       }
-      prev_row = curr_row;
-      curr_row += argb_stride;
     }
   }
   {
@@ -281,7 +332,7 @@ static int GetHistoBits(int method, int use_palette, int width, int height) {
   // Make tile size a function of encoding method (Range: 0 to 6).
   const int histo_bits = (use_palette ? 9 : 7) - method;
   return ClampBits(width, height, histo_bits, MIN_HUFFMAN_BITS,
-                   MAX_HUFFMAN_BITS, MAX_HUFF_IMAGE_SIZE);
+                   MAX_HUFFMAN_BITS, MB_MAX_HUFF_IMAGE_SIZE);
 }
 
 static int GetTransformBits(int method, int histo_bits) {
@@ -417,7 +468,11 @@ WEBP_NODISCARD static int EncoderAnalyze(
     if (!AnalyzeEntropy(pic->argb, width, height, pic->argb_stride, use_palette,
                         enc->palette_size, enc->palette_sorted, transform_bits,
                         &min_entropy_ix, &red_and_blue_always_zero,
-                        red_and_blue_transformed_always_zero)) {
+                        red_and_blue_transformed_always_zero,
+                        (config->image_hint == WEBP_HINT_PHOTO && method > 0 &&
+                         config->thread_level > 0)
+                            ? &enc->stripe_runner
+                            : NULL)) {
       return 0;
     }
     if (method == 6 && config->quality == 100) {
@@ -479,6 +534,12 @@ WEBP_NODISCARD static int EncoderAnalyze(
     }
     crunch_configs[i].sub_configs_size = n_lz77s;
   }
+  if (config->image_hint == WEBP_HINT_PHOTO && !low_effort) {
+    for (i = 0; i < *crunch_configs_size; ++i) {
+      crunch_configs[i].sub_configs[0].lz77 = kLZ77RLE;
+      crunch_configs[i].sub_configs_size = 1;
+    }
+  }
   return 1;
 }
 
@@ -491,7 +552,15 @@ WEBP_NODISCARD static int EncoderInit(VP8LEncoder* const enc) {
   // at most MAX_REFS_BLOCK_PER_IMAGE blocks used:
   const int refs_block_size = (pix_cnt - 1) / MAX_REFS_BLOCK_PER_IMAGE + 1;
   int i;
-  if (!VP8LHashChainInit(&enc->hash_chain, pix_cnt)) return 0;
+  const int rle_only =
+      (enc->config->image_hint == WEBP_HINT_PHOTO && enc->config->method > 0);
+  const int sub_images_size =
+      (int)(VP8LSubSampleSize(width, MIN_TRANSFORM_BITS) *
+            VP8LSubSampleSize(height, MIN_TRANSFORM_BITS)) +
+      MAX_PALETTE_SIZE;
+  const int hash_chain_size =
+      (rle_only && sub_images_size < pix_cnt) ? sub_images_size : pix_cnt;
+  if (!VP8LHashChainInit(&enc->hash_chain, hash_chain_size)) return 0;
 
   for (i = 0; i < 4; ++i) VP8LBackwardRefsInit(&enc->refs[i], refs_block_size);
 
@@ -852,7 +921,8 @@ WEBP_NODISCARD static int EncodeImageNoHuffman(
                                  kLZ77Standard | kLZ77RLE, cache_bits,
                                  /*do_no_cache=*/0, hash_chain, refs_array,
                                  &cache_bits, pic,
-                                 percent_range - percent_range / 2, percent)) {
+                                 percent_range - percent_range / 2, percent,
+                                 /*runner=*/NULL)) {
     goto Error;
   }
   refs = &refs_array[0];
@@ -920,7 +990,7 @@ WEBP_NODISCARD static int EncodeImageInternal(
     int height, int quality, int method, const CrunchConfig* const config,
     int* cache_bits, int histogram_bits_in, size_t init_byte_position,
     int* const hdr_size, int* const data_size, const WebPPicture* const pic,
-    int percent_range, int* const percent) {
+    int percent_range, int* const percent, MBStripeRunner* const runner) {
   const int low_effort = (method == 0);
   const uint32_t histogram_image_xysize =
       VP8LSubSampleSize(width, histogram_bits_in) *
@@ -941,6 +1011,13 @@ WEBP_NODISCARD static int EncodeImageInternal(
   int hdr_size_tmp;
   VP8LHashChain hash_chain_histogram;  // histogram image hash chain
   size_t bw_size_best = ~(size_t)0;
+  int need_hash_chain = 0;
+  for (sub_configs_idx = 0; sub_configs_idx < config->sub_configs_size;
+       ++sub_configs_idx) {
+    if (config->sub_configs[sub_configs_idx].lz77 != kLZ77RLE) {
+      need_hash_chain = 1;
+    }
+  }
   assert(histogram_bits_in >= MIN_HUFFMAN_BITS);
   assert(histogram_bits_in <= MAX_HUFFMAN_BITS);
   assert(hdr_size != NULL);
@@ -993,7 +1070,8 @@ WEBP_NODISCARD static int EncodeImageInternal(
   }
 
   percent_range = remaining_percent / 5;
-  if (!VP8LHashChainFill(hash_chain, quality, argb, width, height, low_effort,
+  if (need_hash_chain &&
+      !VP8LHashChainFill(hash_chain, quality, argb, width, height, low_effort,
                          pic, percent_range, percent)) {
     goto Error;
   }
@@ -1019,10 +1097,11 @@ WEBP_NODISCARD static int EncodeImageInternal(
     int i_percent_range = i_remaining_percent / 4;
     i_remaining_percent -= i_percent_range;
 
-    if (!VP8LGetBackwardReferences(
-            width, height, argb, quality, low_effort, sub_config->lz77,
-            cache_bits_init, sub_config->do_no_cache, hash_chain,
-            &refs_array[0], &cache_bits_best, pic, i_percent_range, percent)) {
+    if (!VP8LGetBackwardReferences(width, height, argb, quality, low_effort,
+                                   sub_config->lz77, cache_bits_init,
+                                   sub_config->do_no_cache, hash_chain,
+                                   &refs_array[0], &cache_bits_best, pic,
+                                   i_percent_range, percent, runner)) {
       goto Error;
     }
 
@@ -1042,7 +1121,7 @@ WEBP_NODISCARD static int EncodeImageInternal(
       if (!VP8LGetHistoImageSymbols(
               width, height, &refs_array[i_cache], quality, method,
               histogram_bits, cache_bits_tmp, &histogram_image, histogram_argb,
-              pic, i_percent_range, percent)) {
+              pic, i_percent_range, percent, runner)) {
         goto Error;
       }
       // Create Huffman bit lengths and codes for each histogram image.
@@ -1161,6 +1240,23 @@ Error:
 // -----------------------------------------------------------------------------
 // Transforms
 
+// Number of stripes for the predictor and cross-colour searches over 'rows'
+// tile rows: from the image size only, so the output never depends on the
+// number of threads.
+static int SearchStripes(const VP8LEncoder* const enc, int low_effort,
+                         int rows) {
+  const WebPConfig* const config = enc->config;
+  int stripes;
+  if (low_effort || config->image_hint != WEBP_HINT_PHOTO ||
+      config->thread_level <= 0) {
+    return 1;
+  }
+  stripes = rows / MB_STRIPE_TILE_ROWS;
+  return (stripes < 1)                ? 1
+         : (stripes > MB_MAX_STRIPES) ? MB_MAX_STRIPES
+                                      : stripes;
+}
+
 static void ApplySubtractGreen(VP8LEncoder* const enc, int width, int height,
                                VP8LBitWriter* const bw) {
   VP8LPutBits(bw, TRANSFORM_PRESENT, 1);
@@ -1182,11 +1278,13 @@ WEBP_NODISCARD static int ApplyPredictFilter(
       max_bits - 2 * (enc->config->method > 4 ? enc->config->method - 4 : 0),
       MIN_TRANSFORM_BITS, MAX_TRANSFORM_BITS, MAX_PREDICTOR_IMAGE_SIZE);
 
-  if (!VP8LResidualImage(width, height, min_bits, max_bits, low_effort,
-                         enc->argb, enc->argb_scratch, enc->transform_data,
-                         near_lossless_strength, enc->config->exact,
-                         used_subtract_green, enc->pic, percent_range / 2,
-                         percent, best_bits)) {
+  if (!VP8LResidualImage(
+          width, height, min_bits, max_bits, low_effort, enc->argb,
+          enc->argb_scratch, enc->transform_data, near_lossless_strength,
+          enc->config->exact, used_subtract_green, enc->pic, percent_range / 2,
+          percent,
+          SearchStripes(enc, low_effort, VP8LSubSampleSize(height, max_bits)),
+          &enc->stripe_runner, best_bits)) {
     return 0;
   }
   VP8LPutBits(bw, TRANSFORM_PRESENT, 1);
@@ -1206,9 +1304,11 @@ WEBP_NODISCARD static int ApplyCrossColorFilter(
     int* const best_bits) {
   const int min_bits = enc->cross_color_transform_bits;
 
-  if (!VP8LColorSpaceTransform(width, height, min_bits, quality, enc->argb,
-                               enc->transform_data, enc->pic, percent_range / 2,
-                               percent, best_bits)) {
+  if (!VP8LColorSpaceTransform(
+          width, height, min_bits, quality, enc->argb, enc->transform_data,
+          enc->pic, percent_range / 2, percent,
+          SearchStripes(enc, low_effort, VP8LSubSampleSize(height, min_bits)),
+          &enc->stripe_runner, best_bits)) {
     return 0;
   }
   VP8LPutBits(bw, TRANSFORM_PRESENT, 1);
@@ -1562,6 +1662,7 @@ WEBP_NODISCARD static VP8LEncoder* VP8LEncoderNew(
 static void VP8LEncoderDelete(VP8LEncoder* enc) {
   if (enc != NULL) {
     int i;
+    MBStripeRunnerEnd(&enc->stripe_runner);
     VP8LHashChainClear(&enc->hash_chain);
     for (i = 0; i < 4; ++i) VP8LBackwardRefsClear(&enc->refs[i]);
     ClearTransformBuffer(enc);
@@ -1748,7 +1849,11 @@ WEBP_NODISCARD static int EncodeStreamHook(void* input, void* data2) {
             bw, enc->argb, &enc->hash_chain, enc->refs, enc->current_width,
             height, quality, config->method, &crunch_configs[idx],
             &enc->cache_bits, enc->histo_bits, byte_position, &hdr_size,
-            &data_size, picture, remaining_percent, &percent)) {
+            &data_size, picture, remaining_percent, &percent,
+            (config->image_hint == WEBP_HINT_PHOTO && config->method > 0 &&
+             config->thread_level > 0)
+                ? &enc->stripe_runner
+                : NULL)) {
       goto Error;
     }
 

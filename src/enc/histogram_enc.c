@@ -1060,17 +1060,71 @@ End:
 // tile row at a time, writing cluster assignments to 'symbols' and recomputing
 // the final histograms in 'out'.
 // Note: we assume that clusters->histograms[]->bit_cost is already up-to-date.
+// Best-cluster search for the tiles [tx_begin, tx_end) of one tile row:
+// best[tx] = index of the cluster, or -1 for an unused tile.
+typedef struct {
+  VP8LHistogramSet* row_histos;
+  const VP8LHistogramSet* clusters;
+  int* best;
+  int tx_begin, tx_end;
+} RemapChunk;
+
+static int RemapChunkHook(void* arg1, void* arg2) {
+  const RemapChunk* const r = (const RemapChunk*)arg1;
+  const int out_size = r->clusters->size;
+  int tx;
+  (void)arg2;
+  for (tx = r->tx_begin; tx < r->tx_end; ++tx) {
+    VP8LHistogram* const h = r->row_histos->histograms[tx];
+    int k;
+    int best_out = 0;
+    int64_t best_bits = WEBP_INT64_MAX;
+    ComputeHistogramCost(h);
+    if (!h->is_used[LITERAL] && !h->is_used[RED] && !h->is_used[BLUE] &&
+        !h->is_used[ALPHA] && !h->is_used[DISTANCE]) {
+      r->best[tx] = -1;
+      continue;
+    }
+    for (k = 0; k < out_size; ++k) {
+      int64_t cur_bits;
+      if (HistogramAddThresh(r->clusters->histograms[k], h, best_bits,
+                             &cur_bits)) {
+        best_bits = cur_bits;
+        best_out = k;
+      }
+    }
+    r->best[tx] = best_out;
+  }
+  return 1;
+}
+
 WEBP_NODISCARD static int HistogramRemapStreaming(
     int xsize, int histogram_bits, int histo_xsize, int histo_ysize,
     int cache_bits, const VP8LBackwardRefs* const refs,
     const VP8LHistogramSet* const clusters, VP8LHistogramSet* const out,
-    uint32_t* const symbols) {
+    uint32_t* const symbols, MBStripeRunner* const runner) {
   VP8LHistogramSet* const row_histos =
       VP8LAllocateHistogramSet(histo_xsize, cache_bits);
   const int out_size = clusters->size;
-  int x = 0, y = 0, ty;
+  int* const best = (int*)WebPSafeMalloc(histo_xsize, sizeof(*best));
+  RemapChunk chunks[MB_MAX_STRIPES];
+  int num_chunks = (runner != NULL) ? histo_xsize / 8 : 1;
+  int x = 0, y = 0, ty, k;
   VP8LRefsCursor c;
-  if (row_histos == NULL) return 0;
+  if (row_histos == NULL || best == NULL) {
+    VP8LFreeHistogramSet(row_histos);
+    WebPSafeFree(best);
+    return 0;
+  }
+  if (num_chunks < 1) num_chunks = 1;
+  if (num_chunks > MB_MAX_STRIPES) num_chunks = MB_MAX_STRIPES;
+  for (k = 0; k < num_chunks; ++k) {
+    chunks[k].row_histos = row_histos;
+    chunks[k].clusters = clusters;
+    chunks[k].best = best;
+    chunks[k].tx_begin = histo_xsize * k / num_chunks;
+    chunks[k].tx_end = histo_xsize * (k + 1) / num_chunks;
+  }
 
   assert(histogram_bits > 0);
   VP8LHistogramSetClear(out);
@@ -1101,36 +1155,31 @@ WEBP_NODISCARD static int HistogramRemapStreaming(
         ++y;
       }
     }
+    if (num_chunks == 1) {
+      (void)RemapChunkHook(&chunks[0], NULL);
+    } else {
+      (void)MBRunStripes(runner, RemapChunkHook, chunks, sizeof(chunks[0]),
+                         num_chunks);
+    }
     for (tx = 0; tx < histo_xsize; ++tx) {
       const int i = ty * histo_xsize + tx;
-      VP8LHistogram* const h = row_histos->histograms[tx];
-      int k;
-      int best_out = 0;
-      int64_t best_bits = WEBP_INT64_MAX;
-      ComputeHistogramCost(h);
-      if (!h->is_used[LITERAL] && !h->is_used[RED] && !h->is_used[BLUE] &&
-          !h->is_used[ALPHA] && !h->is_used[DISTANCE]) {
+      if (best[tx] < 0) {
         // Arbitrarily set to the previous value if unused to help future LZ77.
         // Tile 0 always contains pixel (0, 0) and is never empty.
         assert(i > 0);
         symbols[i] = symbols[i - 1];
         continue;
       }
-      for (k = 0; k < out_size; ++k) {
-        int64_t cur_bits;
-        if (HistogramAddThresh(clusters->histograms[k], h, best_bits,
-                               &cur_bits)) {
-          best_bits = cur_bits;
-          best_out = k;
-        }
-      }
-      symbols[i] = best_out;
-      HistogramAdd(h, out->histograms[best_out], out->histograms[best_out]);
+      symbols[i] = best[tx];
+      HistogramAdd(row_histos->histograms[tx], out->histograms[best[tx]],
+                   out->histograms[best[tx]]);
     }
   }
   assert(!VP8LRefsCursorOk(&c));
 
   VP8LFreeHistogramSet(row_histos);
+  WebPSafeFree(best);
+  (void)out_size;
   return 1;
 }
 
@@ -1142,6 +1191,12 @@ static int32_t GetCombineCostFactor(int histo_size, int quality) {
     if (histo_size > 1024) combine_cost_factor /= 2;
     if (quality <= 50) combine_cost_factor /= 2;
   }
+#if defined(MB_COMBINE_COST_FACTOR_MAX)
+  // Set by the build: upper bound of the factor.
+  if (combine_cost_factor > MB_COMBINE_COST_FACTOR_MAX) {
+    combine_cost_factor = MB_COMBINE_COST_FACTOR_MAX;
+  }
+#endif
   return combine_cost_factor;
 }
 
@@ -1151,7 +1206,7 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
                              VP8LHistogramSet** const image_histo_out,
                              uint32_t* const histogram_symbols,
                              const WebPPicture* const pic, int percent_range,
-                             int* const percent) {
+                             int* const percent, MBStripeRunner* const runner) {
   const int low_effort = (method == 0);
   const int histo_xsize =
       histogram_bits ? VP8LSubSampleSize(xsize, histogram_bits) : 1;
@@ -1282,7 +1337,7 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
     if (out_histo == NULL ||
         !HistogramRemapStreaming(xsize, histogram_bits, histo_xsize,
                                  histo_ysize, cache_bits, refs, clusters,
-                                 out_histo, histogram_symbols)) {
+                                 out_histo, histogram_symbols, runner)) {
       WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
       goto Error;
     }

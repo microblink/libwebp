@@ -195,66 +195,73 @@ static void PredictorAdd10_AVX2(const uint32_t* in, const uint32_t* upper,
 #undef DO_PRED10_SHIFT
 
 // Predictor11: select.
-#define DO_PRED11(OUT)                                                      \
-  do {                                                                      \
-    const __m256i L_lo = _mm256_unpacklo_epi32(L, T);                       \
-    const __m256i TL_lo = _mm256_unpacklo_epi32(TL, T);                     \
-    const __m256i pb = _mm256_sad_epu8(L_lo, TL_lo); /* pb = sum |L-TL|*/   \
-    const __m256i mask = _mm256_cmpgt_epi32(pb, pa);                        \
-    const __m256i A = _mm256_and_si256(mask, L);                            \
-    const __m256i B = _mm256_andnot_si256(mask, T);                         \
-    const __m256i pred = _mm256_or_si256(A, B); /* pred = (pa > b)? L : T*/ \
-    L = _mm256_add_epi8(src, pred);                                         \
-    out[i + (OUT)] = (uint32_t)_mm256_cvtsi256_si32(L);                     \
+#define DO_PRED11(OUT)                                                       \
+  do {                                                                       \
+    const __m128i TL_lo = _mm_and_si128(TL, mask32);                         \
+    const __m128i src_T_lo = _mm_and_si128(src_T, mask32);                   \
+    const __m128i L_plus_src = _mm_add_epi8(L, src);                         \
+    const __m128i pb = _mm_sad_epu8(L, TL_lo); /* pb = sum |L-TL|*/          \
+    const __m128i mask = _mm_cmpgt_epi32(pb, pa);                            \
+    L = _mm_blendv_epi8(src_T_lo, L_plus_src, mask); /* (pb > pa)?L+s:T+s */ \
+    out[i + (OUT)] = (uint32_t)_mm_cvtsi128_si32(L);                         \
   } while (0)
 
 #define DO_PRED11_SHIFT                                       \
   do {                                                        \
     /* Shift the pre-computed value for the next iteration.*/ \
-    T = _mm256_srli_si256(T, 4);                              \
-    TL = _mm256_srli_si256(TL, 4);                            \
-    src = _mm256_srli_si256(src, 4);                          \
-    pa = _mm256_srli_si256(pa, 4);                            \
+    src_T = _mm_srli_si128(src_T, 4);                         \
+    TL = _mm_srli_si128(TL, 4);                               \
+    src = _mm_srli_si128(src, 4);                             \
+    pa = _mm_srli_si128(pa, 4);                               \
   } while (0)
 
 static void PredictorAdd11_AVX2(const uint32_t* in, const uint32_t* upper,
                                 int num_pixels, uint32_t* WEBP_RESTRICT out) {
-  int i, j;
-  __m256i pa;
-  __m256i L = _mm256_setr_epi32((int)out[-1], 0, 0, 0, 0, 0, 0, 0);
+  int i;
+  const __m128i mask32 = _mm_setr_epi32(-1, 0, 0, 0);
+  __m128i L = _mm_cvtsi32_si128((int)out[-1]);
   for (i = 0; i + 8 <= num_pixels; i += 8) {
-    __m256i T = _mm256_loadu_si256((const __m256i*)&upper[i]);
-    __m256i TL = _mm256_loadu_si256((const __m256i*)&upper[i - 1]);
-    __m256i src = _mm256_loadu_si256((const __m256i*)&in[i]);
+    const __m256i T256 = _mm256_loadu_si256((const __m256i*)&upper[i]);
+    const __m256i TL256 = _mm256_loadu_si256((const __m256i*)&upper[i - 1]);
+    const __m256i src256 = _mm256_loadu_si256((const __m256i*)&in[i]);
+    const __m256i src_T256 = _mm256_add_epi8(src256, T256);
+    __m256i pa256;
     {
       // We can unpack with any value on the upper 32 bits, provided it's the
       // same on both operands (so that their sum of abs diff is zero). Here we
-      // use T.
-      const __m256i T_lo = _mm256_unpacklo_epi32(T, T);
-      const __m256i TL_lo = _mm256_unpacklo_epi32(TL, T);
-      const __m256i T_hi = _mm256_unpackhi_epi32(T, T);
-      const __m256i TL_hi = _mm256_unpackhi_epi32(TL, T);
+      // use T256.
+      const __m256i T_lo = _mm256_unpacklo_epi32(T256, T256);
+      const __m256i TL_lo = _mm256_unpacklo_epi32(TL256, T256);
+      const __m256i T_hi = _mm256_unpackhi_epi32(T256, T256);
+      const __m256i TL_hi = _mm256_unpackhi_epi32(TL256, T256);
       const __m256i s_lo = _mm256_sad_epu8(T_lo, TL_lo);
       const __m256i s_hi = _mm256_sad_epu8(T_hi, TL_hi);
-      pa = _mm256_packs_epi32(s_lo, s_hi);  // pa = sum |T-TL|
+      pa256 = _mm256_packs_epi32(s_lo, s_hi);  // pa = sum |T-TL|
     }
     {
-      const __m256i T_bak = T;
-      const __m256i TL_bak = TL;
-      const __m256i src_bak = src;
-      const __m256i pa_bak = pa;
-      for (j = 0; j < 4; ++j) {
-        DO_PRED11(j);
-        DO_PRED11_SHIFT;
-      }
-      T = _mm256_permute2x128_si256(T_bak, T_bak, 1);
-      TL = _mm256_permute2x128_si256(TL_bak, TL_bak, 1);
-      src = _mm256_permute2x128_si256(src_bak, src_bak, 1);
-      pa = _mm256_permute2x128_si256(pa_bak, pa_bak, 1);
-      for (; j < 8; ++j) {
-        DO_PRED11(j);
-        DO_PRED11_SHIFT;
-      }
+      __m128i src_T = _mm256_castsi256_si128(src_T256);
+      __m128i TL = _mm256_castsi256_si128(TL256);
+      __m128i src = _mm256_castsi256_si128(src256);
+      __m128i pa = _mm256_castsi256_si128(pa256);
+      DO_PRED11(0);
+      DO_PRED11_SHIFT;
+      DO_PRED11(1);
+      DO_PRED11_SHIFT;
+      DO_PRED11(2);
+      DO_PRED11_SHIFT;
+      DO_PRED11(3);
+
+      src_T = _mm256_extracti128_si256(src_T256, 1);
+      TL = _mm256_extracti128_si256(TL256, 1);
+      src = _mm256_extracti128_si256(src256, 1);
+      pa = _mm256_extracti128_si256(pa256, 1);
+      DO_PRED11(4);
+      DO_PRED11_SHIFT;
+      DO_PRED11(5);
+      DO_PRED11_SHIFT;
+      DO_PRED11(6);
+      DO_PRED11_SHIFT;
+      DO_PRED11(7);
     }
   }
   if (i != num_pixels) {
@@ -341,7 +348,15 @@ static void AddGreenToBlueAndRed_AVX2(const uint32_t* const src, int num_pixels,
   const __m256i kCstShuffle = _mm256_set_epi8(
       -1, 29, -1, 29, -1, 25, -1, 25, -1, 21, -1, 21, -1, 17, -1, 17, -1, 13,
       -1, 13, -1, 9, -1, 9, -1, 5, -1, 5, -1, 1, -1, 1);
-  for (i = 0; i + 8 <= num_pixels; i += 8) {
+  for (i = 0; i + 16 <= num_pixels; i += 16) {
+    const __m256i in0 = _mm256_loadu_si256((const __m256i*)&src[i]);
+    const __m256i in1 = _mm256_loadu_si256((const __m256i*)&src[i + 8]);
+    const __m256i g0 = _mm256_shuffle_epi8(in0, kCstShuffle);
+    const __m256i g1 = _mm256_shuffle_epi8(in1, kCstShuffle);
+    _mm256_storeu_si256((__m256i*)&dst[i], _mm256_add_epi8(in0, g0));
+    _mm256_storeu_si256((__m256i*)&dst[i + 8], _mm256_add_epi8(in1, g1));
+  }
+  for (; i + 8 <= num_pixels; i += 8) {
     const __m256i in = _mm256_loadu_si256((const __m256i*)&src[i]);  // argb
     const __m256i in_0g0g = _mm256_shuffle_epi8(in, kCstShuffle);    // 0g0g
     const __m256i out = _mm256_add_epi8(in, in_0g0g);
@@ -373,7 +388,27 @@ static void TransformColorInverse_AVX2(const VP8LMultipliers* const m,
       -1, 2, -1, -1, -1, 6, -1, -1, -1, 10, -1, -1, -1, 14, -1, -1, -1, 18, -1,
       -1, -1, 22, -1, -1, -1, 26, -1, -1, -1, 30, -1, -1);
   int i;
-  for (i = 0; i + 8 <= num_pixels; i += 8) {
+  for (i = 0; i + 16 <= num_pixels; i += 16) {
+    const __m256i A0 = _mm256_loadu_si256((const __m256i*)(src + i));
+    const __m256i A1 = _mm256_loadu_si256((const __m256i*)(src + i + 8));
+    const __m256i B0 = _mm256_shuffle_epi8(A0, perm1);  // argb -> g0g0
+    const __m256i B1 = _mm256_shuffle_epi8(A1, perm1);
+    const __m256i C0 = _mm256_mulhi_epi16(B0, mults_rb);
+    const __m256i C1 = _mm256_mulhi_epi16(B1, mults_rb);
+    const __m256i D0 = _mm256_add_epi8(A0, C0);
+    const __m256i D1 = _mm256_add_epi8(A1, C1);
+    const __m256i E0 = _mm256_shuffle_epi8(D0, perm2);
+    const __m256i E1 = _mm256_shuffle_epi8(D1, perm2);
+    const __m256i F0 = _mm256_mulhi_epi16(E0, mults_b2);
+    const __m256i F1 = _mm256_mulhi_epi16(E1, mults_b2);
+    const __m256i G0 = _mm256_add_epi8(D0, F0);
+    const __m256i G1 = _mm256_add_epi8(D1, F1);
+    const __m256i out0 = _mm256_blendv_epi8(G0, A0, mask_ag);
+    const __m256i out1 = _mm256_blendv_epi8(G1, A1, mask_ag);
+    _mm256_storeu_si256((__m256i*)&dst[i], out0);
+    _mm256_storeu_si256((__m256i*)&dst[i + 8], out1);
+  }
+  for (; i + 8 <= num_pixels; i += 8) {
     const __m256i A = _mm256_loadu_si256((const __m256i*)(src + i));
     const __m256i B = _mm256_shuffle_epi8(A, perm1);  // argb -> g0g0
     const __m256i C = _mm256_mulhi_epi16(B, mults_rb);

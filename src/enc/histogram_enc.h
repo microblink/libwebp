@@ -111,7 +111,8 @@ WEBP_NODISCARD int VP8LGetHistoImageSymbols(
     int xsize, int ysize, const VP8LBackwardRefs* const refs, int quality,
     int method, int histogram_bits, int cache_bits,
     VP8LHistogramSet** const image_histo_out, uint32_t* const histogram_symbols,
-    const WebPPicture* const pic, int percent_range, int* const percent);
+    const WebPPicture* const pic, int percent_range, int* const percent,
+    MBStripeRunner* const runner);
 
 // Returns the entropy for the symbols in the input array.
 uint64_t VP8LBitsEntropy(const uint32_t* const array, int n);
