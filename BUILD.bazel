@@ -205,7 +205,6 @@ WEBP_SRCS = [
     "src/utils/bit_reader_utils.h",
     "src/utils/bit_writer_utils.c",
     "src/utils/bit_writer_utils.h",
-    "src/utils/bounds_safety.h",
     "src/utils/color_cache_utils.c",
     "src/utils/color_cache_utils.h",
     "src/utils/endian_inl_utils.h",
@@ -226,7 +225,6 @@ WEBP_SRCS = [
     "src/utils/rescaler_utils.c",
     "src/utils/rescaler_utils.h",
     "src/utils/thread_utils.c",
-    "src/utils/thread_utils.h",
     "src/utils/utils.c",
     "src/utils/utils.h",
 ] + select({
@@ -336,6 +334,9 @@ cc_library(
     name = "libwebp",
     srcs = WEBP_SRCS,
     hdrs = [
+        # The worker interface (WebPSetWorkerInterface), and the header it includes.
+        "src/utils/bounds_safety.h",
+        "src/utils/thread_utils.h",
         "src/webp/decode.h",
         "src/webp/demux.h",
         "src/webp/encode.h",
