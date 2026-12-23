@@ -1,6 +1,6 @@
 module(
     name = "libwebp",
-    version = "1.6.0.mb.3",
+    version = "1.6.1.mb.1",
     compatibility_level = 1,
 )
 

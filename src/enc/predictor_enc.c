@@ -1410,7 +1410,8 @@ static void GetBestGreenRedToBlue(const uint32_t* argb, int stride,
     }
     for (k = 0; k < 2; ++k) {
       if (green_to_blue_best == cg[k] && red_to_blue_best == cr[k]) {
-        iter0 = MB_CC_WARM_SKIP_B;
+        // Keep at least one search iteration: 'iters' is 1 at low quality.
+        iter0 = (MB_CC_WARM_SKIP_B < iters) ? MB_CC_WARM_SKIP_B : iters - 1;
       }
     }
   }
